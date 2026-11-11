@@ -26,16 +26,7 @@ async def list_venues(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
     aggregates. Counts are best-effort — `aggregatedApStatus` is a per-build
     shape, so it is normalised defensively and omitted rather than guessed.
     """
-    rows, tag_map = await asyncio.gather(
-        asyncio.to_thread(fetch.venue_rows, r1, tenant_id),
-        asyncio.to_thread(fetch.venue_tag_map, r1, tenant_id),
-        return_exceptions=True)
-    if isinstance(rows, Exception):
-        raise rows
-    if isinstance(tag_map, Exception):
-        # Tags are a convenience on the picker; the picker must work without them.
-        logger.warning("prism: venue tags unavailable: %s", tag_map)
-        tag_map = {}
+    rows = await asyncio.to_thread(fetch.venue_rows, r1, tenant_id)
 
     venues = []
     for row in rows:
@@ -51,9 +42,7 @@ async def list_venues(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
             "clients": _int_or_none(row.get("clients")),
             "networks": _count_of(row.get("networks")),
             "firmwareUpToDate": row.get("isApFirmwareUpToDate"),
-            # The row itself carries tags only when venue_rows fell back to
-            # GET /venues; otherwise they come from the separate map.
-            "tags": shape.venue_tags(row.get("tags") or tag_map.get(row.get("id"))),
+            "tags": shape.venue_tags(row.get("tagList")),
         })
     venues.sort(key=lambda v: (v["name"] or "").lower())
     return venues

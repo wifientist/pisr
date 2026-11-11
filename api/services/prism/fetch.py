@@ -54,6 +54,11 @@ VENUE_FIELDS = [
     "latitude", "longitude", "aggregatedApStatus", "clients", "networks",
     "operationalSwitches", "switchClients", "isApFirmwareUpToDate",
     "currentApFirmwares", "mesh", "dhcp", "rogueDetection", "isEnforced",
+    # `tagList`, NOT `tags`. /venues/query accepts `tags`, echoes it back in
+    # its `fields` reply and returns it on no row; `tagList` is the field it
+    # actually populates. GET /venues, which used to supply the tags, answers
+    # 405 since R1 retired it (observed 2026-11-11).
+    "tagList",
 ]
 
 # `venues` and `vlanPool` used to be in this list and are not fields on
@@ -137,29 +142,17 @@ def _rows(payload) -> List[Dict[str, Any]]:
 def venue_rows(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
     """
     Every venue in the tenant, enriched with the aggregate counts R1 already
-    keeps. Falls back to the plain venue list, which is always available — the
-    picker has to work even when the query endpoint does not.
+    keeps, tags included (as `tagList`).
+
+    There is no fallback any more. This used to drop back to GET /venues when
+    the query came back empty, and read tags from it separately; R1 retired
+    that endpoint (405 from 2026-11-11), and because `_json` turns a failure
+    into an empty list the tags simply vanished from the picker with nothing
+    louder than an info line. One read, and a failure here is a failure.
     """
     body = {"fields": VENUE_FIELDS, "sortField": "name", "sortOrder": "ASC",
             "page": 0, "pageSize": 500}
-    rows = _rows(_json(_post(r1, "/venues/query", body, tenant_id), "/venues/query"))
-    if rows:
-        return rows
-    logger.info("prism: /venues/query gave nothing, falling back to GET /venues")
-    return _rows(_json(_get(r1, "/venues", tenant_id), "GET /venues", []))
-
-
-def venue_tag_map(r1, tenant_id: Optional[str]) -> Dict[str, Any]:
-    """
-    Every venue's raw tags, keyed by venue id, from GET /venues.
-
-    A separate read because /venues/query ACCEPTS `tags` in `fields`, echoes it
-    back, and returns it on no row — the same trap as the nested AP fields.
-    GET /venues carries them on every tenant probed (2026-09-22), for one call
-    of ~0.2s rather than one detail read per venue.
-    """
-    rows = _rows(_json(_get(r1, "/venues", tenant_id), "GET /venues (tags)", []))
-    return {row.get("id"): row.get("tags") for row in rows if row.get("id")}
+    return _rows(_json(_post(r1, "/venues/query", body, tenant_id), "/venues/query"))
 
 
 def venue_detail(r1, tenant_id: Optional[str], venue_id: str) -> Dict[str, Any]:
