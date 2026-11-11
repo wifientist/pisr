@@ -1662,7 +1662,8 @@ def _config_clean(node: Any, depth: int = 0) -> Any:
 
 def _override_flags(node: Any) -> List[str]:
     """
-    Every `useVenueSettings: false` in a blob, by path.
+    Every `useVenueSettings: false` (or `useVenueOrApGroupSettings: false`)
+    in a blob, by path.
 
     That flag is the one thing in this data that answers the question an
     install review actually asks: is this AP or group running what the venue
@@ -1675,7 +1676,10 @@ def _override_flags(node: Any) -> List[str]:
         if isinstance(value, dict):
             for key, child in value.items():
                 here = f"{path}.{key}" if path else key
-                if key == "useVenueSettings" and child is False:
+                # `useVenueOrApGroupSettings` is the per-AP client-admission
+                # spelling of the same flag (R1's per-AP sub-resources, 2026-11).
+                if key in ("useVenueSettings", "useVenueOrApGroupSettings") \
+                        and child is False:
                     found.append(path or "root")
                 else:
                     walk(child, here)
@@ -1933,18 +1937,40 @@ def config_card(venue_raw: Dict[str, Any], venue_config: Dict[str, Any],
              "mdnsFencing": "mdns-fencing", "radiusOptions": "radius-options",
              "rebootTimeout": "reboot-timeout", "tlsKey": "tls-key",
              "usbPorts": "usb-ports", "roguePolicy": "rogue-policy",
-             "wifiSettings": "wifi-settings",
-             "regulatoryChannels": "regulatory-channels",
              "syslogProfile": "syslog-profile",
-             "dhcpServiceProfile": "dhcp-service-profile",
-             "trustedPorts": "trusted-ports"}
+             "dhcpServiceProfile": "dhcp-service-profile"}
 
     # The R1 endpoint each category came from, for keying baselines on.
+    #
+    # The categories R1 moved off a per-venue endpoint (2026-11) key on where
+    # the data now comes from. `venueQuery` is this venue's /venues/query row,
+    # which is where "is rogue detection on" and "is syslog on" now live —
+    # so the RUCKUS baseline's rogue recommendation is
+    # `venueQuery.rogueDetection.enabled`, not `rogueApSettings.enabled`.
+    # `baselines.RENAMED_KEYS` carries a stored baseline across.
     ENDPOINTS = dict(fetch_module.VENUE_CONFIG_SOURCES)
     ENDPOINTS.update({"venue": "venue", "radio": "apRadioSettings",
                       "mesh": "apMeshSettings",
                       "mgmtVlan": "apManagementTrafficVlanSettings",
-                      "radiusProfiles": "radiusServerProfiles"})
+                      "radiusProfiles": "radiusServerProfiles",
+                      "rogueAp": "venueQuery", "syslog": "venueQuery",
+                      "syslogProfile": "syslogServerProfiles",
+                      "snmp": "snmpAgentProfiles",
+                      "lanPorts": "ethernetPortProfiles",
+                      "dhcpServiceProfile": "dhcpConfigServiceProfiles",
+                      "models": "aps"})
+    # What the tab prints as each category's source, where it is not simply
+    # GET /venues/{id}/<endpoint>.
+    SOURCES = {
+        "rogueAp": "POST /venues/query — rogueDetection",
+        "syslog": "POST /venues/query — syslogServer",
+        "syslogProfile": "POST /syslogServerProfiles/query — this venue's",
+        "snmp": "POST /snmpAgentProfiles/query — this venue's",
+        "lanPorts": "POST /ethernetPortProfiles/query — venue activations",
+        "dhcpServiceProfile": "POST /venues/query, GET /venues/{id}/"
+                              "dhcpConfigServiceProfiles/{profileId}",
+        "models": "The AP list (POST /venues/aps/query)",
+    }
 
     def add(key: str, label: str, source: str, payload: Any, hint: str = "") -> None:
         endpoint = ENDPOINTS.get(key, key)
@@ -1972,14 +1998,6 @@ def config_card(venue_raw: Dict[str, Any], venue_config: Dict[str, Any],
     add("venue", "Venue", "GET /venues/{id}", _config_clean(venue_for_config),
         "The venue object itself, including its floor plans and whether a "
         "scale has been set on them.")
-    # Second, immediately under the venue: this is R1's own aggregate of the
-    # whole Wi-Fi configuration, so it reads as the summary and everything
-    # below it as the detail. Added here rather than in the loop below purely
-    # to get it into that position.
-    add("wifiSettings", "Venue Wi-Fi settings",
-        "GET /venues/{id}/wifiSettings", venue_config.get("wifiSettings"),
-        "RUCKUS ONE's own aggregate of the venue's Wi-Fi configuration. Much "
-        "of it repeats the individual sections below, which is why it leads.")
     add("radio", "Radio", "GET /venues/{id}/apRadioSettings", radio,
         "Per-band channel method, width, power and the permitted channel list.")
     add("mesh", "Mesh", "GET /venues/{id}/apMeshSettings", mesh)
@@ -1988,11 +2006,9 @@ def config_card(venue_raw: Dict[str, Any], venue_config: Dict[str, Any],
         {"managementVlan": mgmt_vlan} if mgmt_vlan is not None else None)
     # ORDERED BY WHAT A READER IS LOOKING FOR, not by endpoint name.
     #
-    # `wifiSettings` sits near the top because it is R1's own aggregate — it
-    # repeats much of what the individual endpoints below return, so it reads
-    # as the summary and they read as the detail. Then radio and spectrum,
-    # then per-model hardware, then the operational services, then
-    # authentication, logging and the rest.
+    # Radio and spectrum, then per-model hardware, then the operational
+    # services, then authentication, logging and the rest. (`wifiSettings`, R1's
+    # aggregate of all of it, used to lead; R1 deprecated it in 2026-11.)
     #
     # Related endpoints are adjacent rather than merged: antenna type and
     # external antenna are two endpoints and stay two sections, so an admin can
@@ -2002,8 +2018,6 @@ def config_card(venue_raw: Dict[str, Any], venue_config: Dict[str, Any],
         # radio and spectrum
         ("availableChannels", "Available channels",
          "What the regulatory domain and AFC permit, per band and width."),
-        ("regulatoryChannels", "Default regulatory channels",
-         "What the regulatory domain permits, before the venue narrows it."),
         ("loadBalancing", "Load balancing & steering",
          "Band balancing, client steering, sticky-client thresholds."),
         ("clientAdmission", "Client admission control",
@@ -2019,8 +2033,9 @@ def config_card(venue_raw: Dict[str, Any], venue_config: Dict[str, Any],
          "What each model supports. Antenna defaults live in here too — there "
          "is no separate endpoint for them."),
         ("lanPorts", "LAN port settings",
-         "Per AP MODEL — the venue default each AP inherits. A per-AP "
-         "`lanPorts` override shows up in the on-demand detail below."),
+         "Per AP MODEL, the ports a non-default ethernet port profile is "
+         "applied to at this venue. A port not listed runs its model's "
+         "default profile. Per-AP overrides show in the on-demand detail."),
         ("usbPorts", "USB ports", "Per AP model."),
         ("led", "AP LEDs", "Per AP model."),
         ("cellular", "Cellular", "Only meaningful on a cellular-capable model."),
@@ -2033,7 +2048,9 @@ def config_card(venue_raw: Dict[str, Any], venue_config: Dict[str, Any],
 
         # security
         ("dosProtection", "DoS protection", ""),
-        ("rogueAp", "Rogue AP detection", "Whether to look for rogues."),
+        ("rogueAp", "Rogue AP detection",
+         "Whether to look for rogues, and the policy that decides what to "
+         "do about one."),
         ("roguePolicy", "Rogue policy", "What to do about one."),
         ("tlsKey", "TLS enhanced key", ""),
 
@@ -2045,27 +2062,33 @@ def config_card(venue_raw: Dict[str, Any], venue_config: Dict[str, Any],
         ("_radiusProfiles", "RADIUS server profiles", ""),
 
         # logging and management
-        ("syslog", "Syslog", ""),
-        ("syslogProfile", "Syslog server profile", ""),
-        ("snmp", "AP SNMP agent", ""),
-        ("dhcpServiceProfile", "DHCP service profile", ""),
+        ("syslog", "Syslog", "Whether APs here send syslog, and to which "
+         "profile."),
+        ("syslogProfile", "Syslog server profile",
+         "The syslog server profile(s) applied to this venue."),
+        ("snmp", "AP SNMP agent",
+         "The AP SNMP agent profile(s) applied to this venue, by name. "
+         "Community strings and users are never read."),
+        ("dhcpServiceProfile", "DHCP service profile",
+         "The venue's DHCP service and the profile behind it. The pools "
+         "themselves are on the Addressing card."),
         ("rebootTimeout", "Auto-reboot timers",
          "How long an AP tolerates losing its gateway or the cloud before "
          "restarting itself."),
-        ("trustedPorts", "Trusted ports", ""),
         ("models", "AP models in use", ""),
     ):
         if key == "_radiusProfiles":
             # Tenant-wide rather than venue-scoped, so it is fetched
             # separately — but it belongs next to the RADIUS options a reader
             # is comparing it against, not stranded at the end of the tab.
-            add("radiusProfiles", label, "GET /radiusServerProfiles",
+            add("radiusProfiles", label, "POST /radiusServerProfiles/query",
                 radius_profiles,
-                "Tenant-wide, not scoped to this venue. Shared secrets are "
-                "redacted before the report leaves the process.")
+                "Tenant-wide, not scoped to this venue. RUCKUS ONE does not "
+                "return shared secrets on this read.")
             continue
         add(key, label,
-            f"GET /venues/{{id}}/{fetch_source(key)}", venue_config.get(key), hint)
+            SOURCES.get(key) or f"GET /venues/{{id}}/{fetch_source(key)}",
+            venue_config.get(key), hint)
 
     # Tenant-wide, not venue-scoped: R1 offers no venue filter on this one, so
     # it is every profile on the EC. Said in the hint rather than implied, or a
@@ -2128,7 +2151,8 @@ def config_card(venue_raw: Dict[str, Any], venue_config: Dict[str, Any],
         # earlier literal counted two of the seven and understated it badly.
         "detailCalls": (min(len(groups), fetch_module.AP_GROUP_CONFIG_LIMIT)
                         * (1 + len(fetch_module.AP_GROUP_CONFIG_SOURCES))
-                        + min(ap_total, fetch_module.AP_CONFIG_LIMIT)),
+                        + min(ap_total, fetch_module.AP_CONFIG_LIMIT)
+                        * len(fetch_module.AP_CONFIG_SOURCES)),
     }
 
 

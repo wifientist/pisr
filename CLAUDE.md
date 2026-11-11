@@ -880,8 +880,8 @@ an upstream.
   blue < amber. The two renderers must keep matching each other; the PDF is
   meant to be the same picture as the screen.
 
-- **The Config tab, and why it is split in two.** Venue-level settings (35
-  categories, one per R1 endpoint) load with the report. AP-group and per-AP
+- **The Config tab, and why it is split in two.** Venue-level settings (about
+  thirty categories, nearly all one per R1 endpoint) load with the report. AP-group and per-AP
   settings do NOT — they are one R1 call per object, and an MDU with a
   per-unit AP group would put several hundred requests behind every report for
   a tab most readers never open. `/prism/{cid}/config/detail` fetches them on a
@@ -913,9 +913,18 @@ an upstream.
   `redact.py` filters `config.categories` by slug, because they live in a list
   and no dotted path can own one.
 
-  `GET /venues/aps/{serial}` is the AP config. Its sibling
-  `GET /venues/{venueId}/aps/{serial}` is a different object whose payload is
-  the AP's plaintext `loginPassword`, and is never called.
+  **Per-AP config is EIGHT sub-resource reads, `fetch.AP_CONFIG_SOURCES`.** It
+  was one, `GET /venues/aps/{serial}`, until R1 deprecated it — and the spec
+  names `GET /venues/{venueId}/aps/{serial}` as its successor. **That successor
+  is the password object** (eight fields, one of them the AP's plaintext
+  `loginPassword`) and is never called; a future deprecation sweep that takes
+  RUCKUS's hint at face value reintroduces exactly the call this tool promises
+  not to make. The settings live in `/venues/{v}/aps/{serial}/radioSettings`,
+  `clientAdmissionControlSettings` and the rest, each with its own
+  `useVenueSettings` — spelled `useVenueOrApGroupSettings` on client admission,
+  which `_override_flags` knows. Name/model/group come from the AP list. A model
+  without a feature answers 422 (BSS colouring, WIFI-10489): a missing block,
+  not a failure. Eight reads an AP is why `AP_CONFIG_LIMIT` came down to 60.
 
   **The venue-config reads are registered individually in `build_report`'s
   `reads` dict, not fetched behind their own thread pool.** They were, briefly,
@@ -935,10 +944,38 @@ an upstream.
   backstop that normally finds nothing. If it ever logs a warning, something
   upstream started leaking.
 
-- **`GET /radiusServerProfiles` returns plaintext `sharedSecret`**, nested
-  under `primary`/`secondary`, in a list. It is also TENANT-WIDE — R1 offers no
-  venue filter — so the Config tab labels it as such rather than letting a
-  reader take it for this venue's configuration.
+- **RADIUS server profiles come from `POST /radiusServerProfiles/query`**, whose
+  `primary`/`secondary` are `"ip:port"` strings with NO shared secret. The
+  deprecated `GET /radiusServerProfiles` returned `sharedSecret` in plaintext;
+  the fetch still allowlists and scrubs in case R1 adds it back. TENANT-WIDE,
+  and labelled so — though the query rows now carry `venueIds` and
+  `wifiNetworkIds`, so narrowing it to the venue is possible if wanted.
+
+- **R1 deprecates without warning headers, and the date has passed.** The
+  spec marks an operation `deprecated: true` with "removed no sooner than
+  08/31/2026" in its description; nothing on the wire says so, and `_json`
+  turns a removed endpoint's 405 into an empty list. That is how `GET /venues`
+  vanished (2026-11-11) and took every venue tag with it, logged at info. **When
+  RUCKUS reships the spec, check every path PRISM calls against its
+  `deprecated` flag** — not just for 404s — and verify the replacement LIVE:
+  RUCKUS's "the following URL can be used" hints are partly boilerplate
+  (`apModels` → `/venues/aps/clients/query`) and once dangerous (above). What
+  the 2026-11 sweep found, so it is not rediscovered:
+
+  - `/venues/query` returns tags as **`tagList`**; it accepts `tags` in
+    `fields`, echoes it, and fills it on no row.
+  - `GET /venues/{id}` is the venue object only. Rogue detection on/off and
+    the syslog switch now live on the venue's `/venues/query` row
+    (`rogueDetection`, `syslogServer`), keyed `venueQuery.*` in baselines;
+    `baselines.RENAMED_KEYS` carries old keys forward.
+  - `/policySets/query` answers **500 to `sortField: id`** (sort by name);
+    `/policyTemplates/policies/query` accepts it. Both 0-indexed.
+  - DHCP pool DEFINITIONS are on the service profile
+    (`/dhcpConfigServiceProfiles/query`); the named successor
+    `wifiDhcpPoolUsages` has usage only. `fetch.dhcp_service` joins three reads.
+  - Ethernet port profiles list only NON-DEFAULT `venueActivations`.
+  - `wifiSettings`, `channels` and `trustedPorts` (which was answering 500)
+    were retired outright, with their section ids.
 
 - **Get the RUCKUS ONE OpenAPI document and READ IT BEFORE PROBING.** Export
   the consolidated API spec from RUCKUS and drop the JSON in `spec/`, which is
@@ -1217,7 +1254,8 @@ an upstream.
   them, the pool's only network here — else "could not be determined". A
   reject-by-default pool's unmatched users get no VLAN at all.
 
-  **`/policyTemplates/policies` must be walked SORTED** (`sort=id,asc`).
+  **`/policyTemplates/policies/query` must be walked SORTED** (`sortField:
+  id`; the GET it replaced took `sort=id,asc`).
   Unsorted, its order shifts between page requests under load: one run in
   three returned 2,456 rows but 2,076 unique ids, and the dedupe silently
   dropped a page. It read as a per-unit set "losing" half its policies between

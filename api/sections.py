@@ -275,8 +275,8 @@ SECTIONS: Tuple[Section, ...] = (
     ),
     Section(
         id="config.lan-ports", label="LAN port settings", tab="config",
-        hint="GET /venues/{id}/lanPortSettings — per AP MODEL, the venue "
-             "default each AP inherits.",
+        hint="POST /ethernetPortProfiles/query — per AP MODEL, the ports a "
+             "non-default profile is applied to at this venue.",
     ),
     Section(
         id="config.model-capabilities",
@@ -286,7 +286,7 @@ SECTIONS: Tuple[Section, ...] = (
     ),
     Section(
         id="config.models", label="AP models in use", tab="config",
-        hint="GET /venues/{id}/apModels",
+        hint="Read off the venue's AP list.",
     ),
     Section(
         id="config.aaa", label="AAA / CLI authentication", tab="config",
@@ -298,19 +298,20 @@ SECTIONS: Tuple[Section, ...] = (
     ),
     Section(
         id="config.rogue-ap", label="Rogue AP detection", tab="config",
-        hint="GET /venues/{id}/rogueApSettings",
+        hint="POST /venues/query — the venue row's rogueDetection.",
     ),
     Section(
         id="config.syslog", label="Syslog", tab="config",
-        hint="GET /venues/{id}/syslogSettings",
+        hint="POST /venues/query — the venue row's syslogServer.",
     ),
     Section(
         id="config.snmp", label="AP SNMP agent", tab="config",
-        hint="GET /venues/{id}/snmpAgentSettings",
+        hint="POST /snmpAgentProfiles/query — the profiles applied here, by "
+             "name only.",
     ),
     Section(
         id="config.led", label="AP LEDs", tab="config",
-        hint="GET /venues/{id}/ledSettings — per AP model.",
+        hint="GET /venues/{id}/apModelLedSettings — per AP model.",
     ),
     Section(
         id="config.bss-coloring", label="BSS coloring", tab="config",
@@ -355,29 +356,17 @@ SECTIONS: Tuple[Section, ...] = (
         hint="GET /venues/{id}/roguePolicySettings",
     ),
     Section(
-        id="config.wifi-settings", label="Venue Wi-Fi settings", tab="config",
-        hint="GET /venues/{id}/wifiSettings",
-    ),
-    Section(
-        id="config.regulatory-channels", label="Default regulatory channels",
-        tab="config", hint="GET /venues/{id}/channels",
-    ),
-    Section(
         id="config.syslog-profile", label="Syslog server profile", tab="config",
-        hint="GET /venues/{id}/syslogServerProfileSettings",
+        hint="POST /syslogServerProfiles/query — the profiles applied here.",
     ),
     Section(
         id="config.dhcp-service-profile", label="DHCP service profile",
-        tab="config", hint="GET /venues/{id}/dhcpConfigServiceProfileSettings",
-    ),
-    Section(
-        id="config.trusted-ports", label="Trusted ports", tab="config",
-        hint="GET /venues/{id}/trustedPorts",
+        tab="config", hint="GET /venues/{id}/dhcpConfigServiceProfiles/{profileId}",
     ),
     Section(
         id="config.radius-profiles", label="RADIUS server profiles", tab="config",
-        hint="GET /radiusServerProfiles — TENANT-WIDE, not scoped to this "
-             "venue. Shared secrets are redacted by api/scrub.py.",
+        hint="POST /radiusServerProfiles/query — TENANT-WIDE, not scoped to "
+             "this venue. That read returns no shared secrets.",
     ),
     Section(
         id="config.ap-groups", label="AP group settings", tab="config",

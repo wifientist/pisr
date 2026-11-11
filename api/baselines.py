@@ -105,6 +105,64 @@ STATUSES = ("verified", "placeholder", "unverified")
 LEVELS = ("venue", "apgroup", "network")
 DEFAULT_LEVEL = "venue"
 
+# VENUE-level baseline keys whose R1 endpoint was retired (spec of 2026-11-11),
+# carried to where the same setting is read now. Same idea as
+# `visibility.RENAMED` for section ids: a stored baseline keyed on the old name
+# would otherwise sit in the file comparing against nothing — which for a
+# "recommended value" column means quietly saying nothing, the failure the
+# `<endpoint>.<path>` keying exists to avoid. Applied on read AND on save
+# (`_migrate_keys`), so the cache and the file agree. Exact key first, then
+# prefix — `ledSettings` became `apModelLedSettings` with an identical payload.
+RENAMED_KEYS: Dict[str, str] = {
+    "rogueApSettings.enabled": "venueQuery.rogueDetection.enabled",
+}
+RENAMED_PREFIXES: Dict[str, str] = {
+    "ledSettings.": "apModelLedSettings.",
+}
+# Endpoints R1 retired with no field-for-field successor. A stored key under one
+# is KEPT — it is an admin's recorded decision and deleting it would lose that —
+# but it can no longer match a row, and the log says so once per load.
+RETIRED_ENDPOINTS = frozenset({
+    "wifiSettings", "channels", "trustedPorts", "syslogSettings",
+    "syslogServerProfileSettings", "snmpAgentSettings", "lanPortSettings",
+    "dhcpConfigServiceProfileSettings", "apModels", "rogueApSettings",
+})
+
+
+def _renamed(key: str) -> str:
+    if key in RENAMED_KEYS:
+        return RENAMED_KEYS[key]
+    for old, new in RENAMED_PREFIXES.items():
+        if key.startswith(old):
+            return new + key[len(old):]
+    return key
+
+
+def _migrate_keys(values: Dict[str, Any], na: set, where: str) -> Tuple[Dict[str, Any], set]:
+    """The venue level's keys, carried across R1's endpoint retirements."""
+    moved = sum(1 for k in list(values) + list(na) if _renamed(k) != k)
+    # A value already stored under the NEW key wins over one migrated onto it:
+    # it was written after the rename, so it is the newer decision.
+    out_values: Dict[str, Any] = {}
+    for k, v in values.items():
+        if _renamed(k) == k:
+            out_values[k] = v
+    for k, v in values.items():
+        out_values.setdefault(_renamed(k), v)
+    out_na = {_renamed(k) for k in na} - set(out_values)
+    if moved:
+        logger.info("baselines: %s: carried %d key(s) from a retired R1 endpoint "
+                    "to its successor. The next save writes the new keys.",
+                    where, moved)
+    stale = sorted(k for k in list(out_values) + list(out_na)
+                   if k.split(".", 1)[0] in RETIRED_ENDPOINTS)
+    if stale:
+        logger.warning("baselines: %s holds %d recommendation(s) on R1 endpoints "
+                       "that no longer exist (%s) — kept, but they match nothing. "
+                       "Remove them in the Baselines editor.",
+                       where, len(stale), ", ".join(stale[:6]))
+    return out_values, out_na
+
 
 def _level(level: Optional[str]) -> str:
     """A known level, defaulting to venue — so an old caller that passes none,
@@ -242,6 +300,8 @@ class Baseline:
             # Back-compat: a flat file is the venue level.
             values[DEFAULT_LEVEL], na[DEFAULT_LEVEL] = _section(
                 raw.get("values"), raw.get("notApplicable"))
+        values[DEFAULT_LEVEL], na[DEFAULT_LEVEL] = _migrate_keys(
+            values[DEFAULT_LEVEL], na[DEFAULT_LEVEL], str(raw.get("name") or "baseline"))
         return values, na
 
     @staticmethod
@@ -470,8 +530,12 @@ class Baseline:
             raw_values = section.get("values") if isinstance(section, dict) else None
             raw_na = section.get("notApplicable") if isinstance(section, dict) else None
             vals = {k: v for k, v in (raw_values or {}).items() if isinstance(k, str)}
-            na = sorted({k for k in (raw_na or [])
-                         if isinstance(k, str) and k not in vals})
+            na_set = {k for k in (raw_na or []) if isinstance(k, str)}
+            if lvl == DEFAULT_LEVEL:
+                # As `_read_levels` does, or a save from a portal holding the
+                # old keys would write them back and the cache would disagree.
+                vals, na_set = _migrate_keys(vals, na_set, "save")
+            na = sorted(k for k in na_set if k not in vals)
             clean_levels[lvl] = {"values": vals, "notApplicable": na}
         status = status if status in STATUSES else "unverified"
 

@@ -113,8 +113,8 @@ async def main():
           else json.dumps(prop, indent=1)[:500])
 
     print("mgmt VLAN:", await asyncio.to_thread(fetch.ap_management_vlan, r1, tenant, venue_id))
-    pools = await asyncio.to_thread(fetch.dhcp_pools, r1, tenant, venue_id)
-    print("dhcp pools:", len(pools))
+    dhcp = await asyncio.to_thread(fetch.dhcp_service, r1, tenant, venue_id)
+    print("dhcp pools:", len(dhcp["pools"]))
 
     # ── the real thing ──
     report = await build_report(r1, tenant, venue_id)

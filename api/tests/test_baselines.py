@@ -170,7 +170,11 @@ def test_field_catalogue_covers_endpoints_and_typed():
     def field(ep, path):
         return endpoints.get(ep, {}).get("fields", {}).get(path)
 
-    assert field("rogueApSettings", "enabled")["type"] == "boolean"
+    assert field("venueQuery", "rogueDetection.enabled")["type"] == "boolean"
+    # Retired by R1 (2026-11) and so out of the catalogue — an editor offering
+    # a field nothing reads would invite a recommendation that matches nothing.
+    for gone in ("rogueApSettings", "wifiSettings", "syslogSettings", "ledSettings"):
+        assert gone not in endpoints, gone
     steering = field("apLoadBalancingSettings", "steeringMode")
     assert steering["type"] == "string" and "BASIC" in steering.get("enum", [])
     assert field("apRebootTimeoutSettings", "gatewayLossTimeout")["type"] == "integer"
@@ -288,12 +292,47 @@ def test_saving_one_level_preserves_the_others():
     these assert the round-trip keeps every level the body carried."""
     _fresh()
     baselines.save_org({
-        "venue": {"values": {"rogueApSettings.enabled": True}, "notApplicable": []},
+        "venue": {"values": {"venueQuery.rogueDetection.enabled": True}, "notApplicable": []},
         "apgroup": {"values": {"radioSettings.radioParams5G.txPower": "FULL"}, "notApplicable": []},
     }, None, "verified", "src", True, "t")
     full = baselines.ORG.full()
-    assert full["levels"]["venue"]["values"]["rogueApSettings.enabled"] is True
+    assert full["levels"]["venue"]["values"]["venueQuery.rogueDetection.enabled"] is True
     assert full["levels"]["apgroup"]["values"]["radioSettings.radioParams5G.txPower"] == "FULL"
+
+
+def test_keys_on_retired_endpoints_are_carried_to_their_successor():
+    """A baseline saved before R1 retired rogueApSettings and ledSettings keeps
+    its recommendations — on read from disk AND through a save — rather than
+    silently comparing against nothing. A key already under the new name wins,
+    being the later decision; one with no successor is kept, not dropped."""
+    values, na = baselines.Baseline._read_levels({"levels": {"venue": {
+        "values": {"rogueApSettings.enabled": True,
+                   "ledSettings.[].ledEnabled": False,
+                   "wifiSettings.countryCode": "GB"},
+        "notApplicable": ["rogueApSettings.reportThreshold"]}}})
+    assert values["venue"] == {"venueQuery.rogueDetection.enabled": True,
+                               "apModelLedSettings.[].ledEnabled": False,
+                               "wifiSettings.countryCode": "GB"}, values["venue"]
+    assert na["venue"] == {"rogueApSettings.reportThreshold"}, na["venue"]
+
+    values, _ = baselines.Baseline._read_levels({"levels": {"venue": {"values": {
+        "rogueApSettings.enabled": False,
+        "venueQuery.rogueDetection.enabled": True}}}})
+    assert values["venue"] == {"venueQuery.rogueDetection.enabled": True}
+
+    # Only the venue level: the same key at the AP-group level is a different
+    # setting, and nothing there was retired.
+    values, _ = baselines.Baseline._read_levels({"levels": {"apgroup": {"values": {
+        "ledSettings.ledEnabled": True}}}})
+    assert values["apgroup"] == {"ledSettings.ledEnabled": True}
+
+    _fresh()
+    baselines.save_org({"venue": {"values": {"rogueApSettings.enabled": True},
+                                  "notApplicable": []}},
+                       None, "unverified", "", True, "t")
+    full = baselines.ORG.full()
+    assert full["levels"]["venue"]["values"] == {
+        "venueQuery.rogueDetection.enabled": True}, full["levels"]["venue"]
 
 
 def test_config_row_reads_the_apgroup_level_when_asked():

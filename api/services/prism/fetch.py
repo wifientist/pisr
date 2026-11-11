@@ -235,14 +235,127 @@ def ap_management_vlan(r1, tenant_id: Optional[str], venue_id: str) -> Optional[
     return vlan
 
 
-def dhcp_pools(r1, tenant_id: Optional[str], venue_id: str) -> List[Dict[str, Any]]:
-    return _rows(_json(_get(r1, f"/venues/{venue_id}/dhcpPools", tenant_id),
-                       "venue dhcpPools", []))
+def venue_summary(r1, tenant_id: Optional[str], venue_id: str) -> Dict[str, Any]:
+    """
+    This venue's own row from /venues/query.
+
+    GET /venues/{id} is the venue OBJECT — name, address, description, tags —
+    and nothing else. The settings that used to have their own venue endpoints
+    and now do not (`rogueApSettings`, `syslogSettings`, the DHCP service
+    switch) are summarised on the query row instead, as `rogueDetection`,
+    `syslogServer` and `dhcp`. One read, filtered to one id.
+    """
+    body = {"fields": VENUE_SUMMARY_FIELDS, "filters": {"id": [venue_id]},
+            "page": 1, "pageSize": 10}
+    for row in _rows(_json(_post(r1, "/venues/query", body, tenant_id),
+                           "venue summary", [])):
+        if row.get("id") == venue_id:
+            return row
+    return {}
+
+
+VENUE_SUMMARY_FIELDS = ["id", "name", "tagList", "rogueDetection", "syslogServer",
+                        "dhcp", "mesh"]
+
+
+# The pool definition PRISM reports. `wifiDhcpPoolUsages`, which RUCKUS names
+# as the successor to GET /venues/{id}/dhcpPools, carries only name and usage —
+# so the definition is read from the service profile and the usage joined on by
+# pool NAME, which is the only key the usage rows carry.
+_DHCP_POOL_KEEP = ("id", "name", "description", "subnetAddress", "subnetMask",
+                   "startIpAddress", "endIpAddress", "vlanId", "primaryDnsIp",
+                   "secondaryDnsIp", "leaseTimeHours", "leaseTimeMinutes")
+
+
+def dhcp_service(r1, tenant_id: Optional[str], venue_id: str) -> Dict[str, Any]:
+    """
+    The venue's DHCP service: its pools, and the venue-side settings of the
+    profile that defines them. THREE reads, and only one when the venue has no
+    DHCP service profile — which is most venues.
+
+      1. POST /dhcpConfigServiceProfiles/query — every profile on the tenant,
+         each naming its `venueIds` and carrying full pool definitions. Filtered
+         here rather than by R1, so a filter R1 ignores cannot hand back another
+         venue's profile.
+      2. GET /venues/{id}/dhcpConfigServiceProfiles/{profileId} — which pools
+         are ACTIVE here, which APs serve DHCP and in what role.
+      3. GET /venues/{id}/wifiDhcpPoolUsages — used/total per pool, by name.
+
+    Replaces GET /venues/{id}/dhcpPools and .../dhcpConfigServiceProfileSettings,
+    both deprecated. Returns {"pools": [...], "settings": {...} | None}, where
+    `pools` has the same row shape the deprecated endpoint returned, so
+    `shape.addressing_card` and `shape.vlan_card` are unchanged.
+    """
+    profiles = _rows(_json(_post(r1, "/dhcpConfigServiceProfiles/query",
+                                 {"page": 1, "pageSize": 500}, tenant_id),
+                           "dhcpConfigServiceProfiles/query", []))
+    mine = [p for p in profiles if venue_id in (p.get("venueIds") or [])]
+    if not mine:
+        return {"pools": [], "settings": None}
+    if len(mine) > 1:
+        # R1 allows one DHCP service profile per venue; more than one means the
+        # rows are not what this code assumes, so say so rather than merge.
+        logger.warning("prism: %d DHCP service profiles name venue %s; using the first",
+                       len(mine), venue_id)
+    profile = mine[0]
+    pid = profile.get("id")
+    venue_side = _json(_get(r1, f"/venues/{venue_id}/dhcpConfigServiceProfiles/{pid}",
+                            tenant_id), "venue dhcpConfigServiceProfile", {}) or {}
+    usage = _json(_get(r1, f"/venues/{venue_id}/wifiDhcpPoolUsages", tenant_id),
+                  "venue wifiDhcpPoolUsages", {})
+    usage_rows = (usage.get("wifiDhcpPoolUsages") if isinstance(usage, dict)
+                  else usage) or []
+    by_name = {u.get("name"): u for u in usage_rows if isinstance(u, dict)}
+    active = venue_side.get("activeDhcpPoolNames")
+    active = set(active) if isinstance(active, list) else None
+
+    pools = []
+    for pool in profile.get("dhcpPools") or []:
+        if not isinstance(pool, dict):
+            continue
+        row = {k: pool.get(k) for k in _DHCP_POOL_KEEP if k in pool}
+        used = by_name.get(pool.get("name")) or {}
+        row["usedIpCount"] = used.get("usedIpCount")
+        row["totalIpCount"] = used.get("totalIpCount")
+        # Unknown, not False, when the venue-side read failed: "inactive" is a
+        # claim, and a failed read is not evidence for it.
+        row["active"] = (pool.get("name") in active) if active is not None else None
+        pools.append(row)
+
+    settings = {"serviceProfileId": pid, "serviceName": profile.get("name"),
+                **{k: v for k, v in venue_side.items() if k != "activeDhcpPoolNames"},
+                "activeDhcpPoolNames": sorted(active) if active is not None else None}
+    return {"pools": pools, "settings": settings}
 
 
 def ap_groups(r1, tenant_id: Optional[str], venue_id: str) -> List[Dict[str, Any]]:
-    return _rows(_json(_get(r1, f"/venues/{venue_id}/apGroups", tenant_id),
-                       "venue apGroups", []))
+    """
+    The venue's AP groups: id, name, whether it is the default, and members.
+
+    POST /venues/apGroups/query, filtered to the venue. Replaces the deprecated
+    GET /venues/{id}/apGroups, which embedded a full config blob for every AP in
+    every group — nothing here read it, and on a per-unit MDU it was the
+    heaviest reply in the report. Walked page by page: a per-unit venue can have
+    hundreds of groups.
+    """
+    out: List[Dict[str, Any]] = []
+    for page in range(1, AP_GROUP_PAGE_LIMIT + 1):
+        body = {"fields": ["id", "name", "isDefault", "apSerialNumbers", "venueId"],
+                "filters": {"venueId": [venue_id]}, "sortField": "name",
+                "sortOrder": "ASC", "page": page, "pageSize": AP_GROUP_PAGE_SIZE}
+        payload = _json(_post(r1, "/venues/apGroups/query", body, tenant_id),
+                        f"/venues/apGroups/query page={page}", {}) or {}
+        rows = [r for r in _rows(payload) if r.get("venueId") in (None, venue_id)]
+        out.extend(rows)
+        total = payload.get("totalCount") if isinstance(payload, dict) else None
+        if len(_rows(payload)) < AP_GROUP_PAGE_SIZE or (
+                isinstance(total, int) and len(out) >= total):
+            break
+    return out
+
+
+AP_GROUP_PAGE_SIZE = 500
+AP_GROUP_PAGE_LIMIT = 20
 
 
 def radio_settings(r1, tenant_id: Optional[str], venue_id: str) -> Dict[str, Any]:
@@ -319,21 +432,13 @@ VENUE_CONFIG_SOURCES = {
     "directedMulticast": "apDirectedMulticastSettings",
     "smartMonitor": "apSmartMonitorSettings",
     "bandMode": "apModelBandModeSettings",
-    # Per AP MODEL, not per AP: a list with one entry per model present, each
-    # carrying its own lanPorts array. The venue-level default that a per-AP
-    # `lanPorts` override (visible in the on-demand detail) departs from.
-    # `apModelLanPortSettings` returns the identical payload; one is enough.
-    "lanPorts": "lanPortSettings",
     # Includes externalAntenna gain and per-band enable, which is where the
     # antenna defaults live — there is no separate antenna endpoint.
     "modelCapabilities": "apModelCapabilities",
-    "models": "apModels",
     "aaa": "aaaSettings",
     "dosProtection": "apDosProtectionSettings",
-    "rogueAp": "rogueApSettings",
-    "syslog": "syslogSettings",
-    "snmp": "snmpAgentSettings",
-    "led": "ledSettings",
+    # `apModelLedSettings`, not `ledSettings` (deprecated) — same payload.
+    "led": "apModelLedSettings",
     "bssColoring": "apBssColoringSettings",
     "cellular": "apCellularSettings",
     # Found in the OpenAPI spec under spec/ rather than by guessing. The first
@@ -349,12 +454,23 @@ VENUE_CONFIG_SOURCES = {
     "tlsKey": "apTlsKeyEnhancedSettings",
     "usbPorts": "apModelUsbPortSettings",
     "roguePolicy": "roguePolicySettings",
-    "wifiSettings": "wifiSettings",
-    "regulatoryChannels": "channels",
-    "syslogProfile": "syslogServerProfileSettings",
-    "dhcpServiceProfile": "dhcpConfigServiceProfileSettings",
-    "trustedPorts": "trustedPorts",
 }
+
+# Retired with R1's deprecation of their endpoints (spec of 2026-11-11), and
+# deliberately NOT replaced:
+#
+#   wifiSettings    R1's aggregate of the venue's Wi-Fi config. Every part of
+#                   it is read from its own endpoint above, and it was where
+#                   `apPassword` came from — the scrubber's first real catch.
+#   channels        The regulatory default list; `wifiAvailableChannels`
+#                   already shows what the venue may use.
+#   trustedPorts    Answered HTTP 500 before it was removed, with no successor.
+#
+# And re-sourced, because the data survives somewhere else (see
+# `venue_config_extras`): rogueAp and syslog come off the venue's /venues/query
+# row, syslogProfile and snmp from their tenant profile listings filtered to
+# this venue, lanPorts from the ethernet port profiles' venue activations,
+# dhcpServiceProfile from `dhcp_service`, and models from the AP list.
 
 # Settings that genuinely have no VENUE-level endpoint, confirmed against the
 # OpenAPI spec in spec/ rather than by guessing at names. Both exist, but not
@@ -384,12 +500,35 @@ AP_GROUP_CONFIG_SOURCES = {
     "availableChannels": "wifiAvailableChannels",
 }
 
-# Per-AP config is one call per AP — the bulk `/venues/aps/query` accepts the
-# nested field names and returns nothing for them, verified 2026-08-28. So a
-# large venue would be hundreds of requests, and this caps it rather than
-# letting a report quietly take a minute. The cap is reported in the payload so
-# the UI can say the list is partial instead of implying it is complete.
-AP_CONFIG_LIMIT = 100
+# Per AP, one R1 read per entry. These REPLACE GET /venues/aps/{serial}, which
+# R1 deprecated and pointed at GET /venues/{venueId}/aps/{serial} as its
+# successor — a different object whose payload is the AP's plaintext
+# `loginPassword`, and which PRISM never calls. The config lives in these
+# sub-resources instead, each carrying its own `useVenueSettings` (or, on
+# client admission, `useVenueOrApGroupSettings`) — which is the only thing the
+# detail view reads them for. Keys match the old combined blob's, so a reader
+# of the tab sees the same category names.
+#
+# A model that lacks a feature answers 422 (`bssColoringSettings` on an older
+# AP: WIFI-10489), which `_json` turns into a missing block, not an error.
+AP_CONFIG_SOURCES = {
+    "radio": "radioSettings",
+    "clientAdmissionControl": "clientAdmissionControlSettings",
+    "bandMode": "bandModeSettings",
+    "lanPorts": "lanPortSpecificSettings",
+    "led": "ledSettings",
+    "bssColoring": "bssColoringSettings",
+    "directedMulticast": "directedMulticastSettings",
+    "smartMonitor": "smartMonitorSettings",
+}
+
+# Per-AP config is one call per AP_CONFIG_SOURCES entry per AP — the bulk
+# `/venues/aps/query` accepts the nested field names and returns nothing for
+# them, verified 2026-08-28. Eight reads an AP since R1 split the AP object up
+# (2026-11), so the cap came down from 100 to keep the on-demand route inside
+# Cloudflare's 100-second origin timeout beside the group and network reads.
+# The cap is reported in the payload so the UI can say the list is partial.
+AP_CONFIG_LIMIT = 60
 
 # Per AP-group, the same reasoning at eight calls a group (the group itself
 # plus AP_GROUP_CONFIG_SOURCES). A per-unit MDU has hundreds of groups, and
@@ -435,14 +574,94 @@ def scrub_venue_config(blocks: Dict[str, Any]) -> Dict[str, Any]:
     return cleaned
 
 
+_RADIUS_KEEP = ("id", "name", "type", "primary", "secondary", "isEnforced",
+                "venueIds", "wifiNetworkIds")
+
+
+def _venue_profiles(r1, tenant_id: Optional[str], venue_id: str, path: str,
+                    keep: tuple) -> Optional[List[Dict[str, Any]]]:
+    """Rows of a tenant-wide profile listing that name this venue, allowlisted."""
+    payload = _json(_post(r1, path, {"page": 1, "pageSize": 500,
+                                     "fields": list(keep) + ["venueIds"]}, tenant_id),
+                    path, None)
+    if payload is None:
+        # None, not []: the Config tab says "R1 did not return this" for None
+        # and "nothing configured" for an empty list, and only one is true.
+        return None
+    rows = _rows(payload)
+    return [{k: row.get(k) for k in keep if k in row}
+            for row in rows
+            if isinstance(row, dict) and venue_id in (row.get("venueIds") or [])]
+
+
+# Allowlists, not denylists. An SNMP profile row ALSO carries `communityNames`
+# and `userNames` — a v2c community string is a working credential — so the
+# request names its fields and the reply is cut to these again on the way in.
+_SYSLOG_KEEP = ("id", "name", "primaryServer", "secondaryServer", "facility",
+                "flowLevel")
+_SNMP_KEEP = ("id", "name")
+_ETHERNET_KEEP = ("id", "name", "type", "untagId", "vlanMembers", "authType",
+                  "isDefault")
+
+
+def syslog_profiles(r1, tenant_id: Optional[str], venue_id: str) -> Optional[List[Dict[str, Any]]]:
+    """Syslog server profiles applied to this venue. Replaces the deprecated
+    GET /venues/{id}/syslogSettings and .../syslogServerProfileSettings."""
+    return _venue_profiles(r1, tenant_id, venue_id, "/syslogServerProfiles/query",
+                           _SYSLOG_KEEP)
+
+
+def snmp_profiles(r1, tenant_id: Optional[str], venue_id: str) -> Optional[List[Dict[str, Any]]]:
+    """AP SNMP agent profiles applied to this venue — names only. Replaces the
+    deprecated GET /venues/{id}/snmpAgentSettings."""
+    return _venue_profiles(r1, tenant_id, venue_id, "/snmpAgentProfiles/query",
+                           _SNMP_KEEP)
+
+
+def lan_port_profiles(r1, tenant_id: Optional[str], venue_id: str) -> Optional[List[Dict[str, Any]]]:
+    """
+    LAN port settings per AP MODEL, from the ethernet port profiles R1 now
+    keeps them in. Replaces the deprecated GET /venues/{id}/lanPortSettings.
+
+    Shaped back to `[{model, lanPorts: [{portId, profile...}]}]` so the Config
+    tab's per-model handling is unchanged. NOTE what it covers: a profile's
+    `venueActivations` lists only the (model, port) pairs a non-default profile
+    has been applied to at this venue — five on a venue whose old payload listed
+    96 ports across 50 models, most of them models not installed. A port not
+    listed runs its model's default profile (the tenant's `isDefault` ACCESS /
+    TRUNK profiles), which is not repeated per port here.
+    """
+    payload = _json(_post(r1, "/ethernetPortProfiles/query",
+                          {"page": 1, "pageSize": 500}, tenant_id),
+                    "/ethernetPortProfiles/query", None)
+    if payload is None:
+        return None
+    rows = _rows(payload)
+    by_model: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        profile = {k: row.get(k) for k in _ETHERNET_KEEP if k in row}
+        for act in row.get("venueActivations") or []:
+            if isinstance(act, dict) and act.get("venueId") == venue_id:
+                by_model.setdefault(str(act.get("apModel") or "?"), []).append(
+                    {"portId": act.get("portId"), **profile})
+    return [{"model": model,
+             "lanPorts": sorted(ports, key=lambda p: (p.get("portId") is None,
+                                                       p.get("portId") or 0))}
+            for model, ports in sorted(by_model.items())]
+
+
 def radius_server_profiles(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
     """
-    RADIUS server profiles. TENANT-WIDE, not venue-scoped — R1 offers no venue
-    filter, so this is every profile on the EC and the UI says so.
+    RADIUS server profiles. TENANT-WIDE — every profile on the EC, and the UI
+    says so.
 
-    CARRIES SHARED SECRETS. `primary.sharedSecret` and `secondary.sharedSecret`
-    come back in plaintext, so they are removed HERE rather than only at the
-    report boundary.
+    POST /radiusServerProfiles/query, which replaces the deprecated GET. The
+    query form carries `primary`/`secondary` as "ip:port" strings with NO
+    shared secret — the GET returned it in plaintext — so this is the safer
+    read as well as the supported one. Rows are still allowlisted and scrubbed
+    here, because a field R1 adds to this reply is exactly the case for it.
 
     Why both: `redact.redact` scrubs every report on the way out and is the
     guarantee, but between `build_report` and that boundary the secret would
@@ -451,8 +670,12 @@ def radius_server_profiles(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]
     credential never enters the report at all, and the boundary scrub goes back
     to being what it is meant to be: a backstop that normally finds nothing.
     """
-    rows = _rows(_json(_get(r1, "/radiusServerProfiles", tenant_id),
-                       "radiusServerProfiles", []))
+    rows = _rows(_json(_post(r1, "/radiusServerProfiles/query",
+                             {"page": 1, "pageSize": 500, "sortField": "name",
+                              "sortOrder": "ASC"}, tenant_id),
+                       "radiusServerProfiles/query", []))
+    rows = [{k: row.get(k) for k in _RADIUS_KEEP if k in row}
+            for row in rows if isinstance(row, dict)]
     cleaned, removed = scrub.scrub(rows)
     if removed:
         logger.debug("prism: removed %d shared secret(s) from RADIUS profiles at "
@@ -542,18 +765,22 @@ def ap_group_config_one(r1, tenant_id: Optional[str], venue_id: str,
                  f"apGroup {group_id} {path}", None)
 
 
-def ap_config(r1, tenant_id: Optional[str], serial: str) -> Optional[Dict[str, Any]]:
+def ap_config_one(r1, tenant_id: Optional[str], venue_id: str, serial: str,
+                  key: str) -> Any:
     """
-    One AP's full configuration, including its per-radio parameters and the
-    `useVenueSettings` flags that say what it overrides.
+    ONE configuration sub-resource of one AP, by AP_CONFIG_SOURCES key.
 
-    NOTE the path: `/venues/aps/{serial}`, with no venue id. The sibling
-    `/venues/{venueId}/aps/{serial}` also exists and returns something quite
-    different — a three-key object whose payload is the AP's plaintext
-    `loginPassword`. That one is never called from here.
+    One call per invocation, for the reason `venue_config_one` gives: the route
+    fans every AP's reads out through the one default executor.
+
+    NOTE the venue id in the path, which the deprecated GET /venues/aps/{serial}
+    did not need. The bare `/venues/{venueId}/aps/{serial}` — no suffix — is the
+    password object and is never called; `require_id` on both ids and the fixed
+    suffix table here are what keep this from ever building that path.
     """
-    return _json(_get(r1, f"/venues/aps/{serial}", tenant_id),
-                 f"ap config {serial}", None)
+    path = AP_CONFIG_SOURCES[key]
+    return _json(_get(r1, f"/venues/{venue_id}/aps/{serial}/{path}", tenant_id),
+                 f"ap {serial} {path}", None)
 
 
 # What `/alarms/query` will actually return. Sent explicitly because the
@@ -845,10 +1072,24 @@ def policy_sets(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
     """
     Adaptive policy sets, with the counts and names R1 already denormalises.
 
-    GET, not POST /policySets/query — the query form returns zero rows on every
-    tenant tested while the GET returns the full list.
+    POST /policySets/query. The GET was deprecated; this file once said the
+    query form returned zero rows on every tenant tested, and by 2026-11-11 it
+    returned exactly what the GET did (an empty body is accepted). 0-INDEXED.
     """
-    return _rows(_json(_get(r1, "/policySets", tenant_id), "GET /policySets", []))
+    out: List[Dict[str, Any]] = []
+    for page in range(POLICY_PAGE_LIMIT):
+        # Sorted by NAME: this endpoint answers HTTP 500 to `sortField: id`,
+        # which /policyTemplates/policies/query accepts (2026-11-11). A sort is
+        # here only so the pages are stable; any unique-enough field will do.
+        payload = _json(_post(r1, "/policySets/query",
+                              {"page": page, "pageSize": POLICY_PAGE_SIZE,
+                               "sortField": "name", "sortOrder": "ASC"}, tenant_id),
+                        f"/policySets/query page={page}", {})
+        rows = _rows(payload)
+        out.extend(rows)
+        if len(rows) < POLICY_PAGE_SIZE:
+            break
+    return out
 
 
 def adaptive_policies(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
@@ -862,9 +1103,11 @@ def adaptive_policies(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
     /policyTemplates/{id}/policies returns a thinner row whose
     `radiusAttributeGroupId` is always null.
 
-    0-INDEXED and honours `size` (page 1 of 200 returns nothing when there are
-    54 policies). Note that is the opposite of /dpskServices/query, which 500s
-    on page 0.
+    POST /policyTemplates/policies/query, which replaces the deprecated GET of
+    the same path; same `content`/`paging` envelope. 0-INDEXED (page 0 is the
+    first page; the reply's `paging.page` says 1 for it, which is a label, not
+    an index). Note that is the opposite of /dpskServices/query, which 500s on
+    page 0. Verified 2026-11-11: 2,032 of 2,032 unique policies over 21 pages.
 
     PAGINATED ON PURPOSE. This used to fetch a single page of 500, which on a
     per-unit DPSK MDU (one policy per unit is common) silently truncated the
@@ -873,23 +1116,24 @@ def adaptive_policies(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
     chain, turning a fetch limit into hundreds of phantom findings. Same bug and
     same fix as wifi_networks. Page until a short page comes back.
 
-    SORTED ON PURPOSE, by id. With no sort the endpoint's order is not stable
+    SORTED ON PURPOSE, by id (`sortField: id`). With no sort the endpoint's order is not stable
     between page requests: under concurrent load a page can repeat rows from
     another, the dedupe below silently drops them, and a whole page of policies
     vanishes. Measured 2026-09-22: one run in three returned 2,456 rows but
     only 2,076 unique ids; `sort=id,asc` was complete every time. It surfaced
     as a per-unit set "losing" half its policies between two identity traces,
     and it equally made the report's policy-chain check flag phantom links.
+    Measured on the GET; the query is sorted the same way for the same reason.
     The walk is then checked against `paging.totalCount`.
     """
     out: List[Dict[str, Any]] = []
     seen: set = set()
     total: Optional[int] = None
     for page in range(POLICY_PAGE_LIMIT):
-        payload = _json(_get(r1, "/policyTemplates/policies", tenant_id,
-                             params={"page": page, "size": POLICY_PAGE_SIZE,
-                                     "sort": "id,asc"}),
-                        f"GET /policyTemplates/policies page={page}", [])
+        payload = _json(_post(r1, "/policyTemplates/policies/query",
+                              {"page": page, "pageSize": POLICY_PAGE_SIZE,
+                               "sortField": "id", "sortOrder": "ASC"}, tenant_id),
+                        f"/policyTemplates/policies/query page={page}", [])
         paging = payload.get("paging") if isinstance(payload, dict) else None
         if isinstance(paging, dict) and isinstance(paging.get("totalCount"), int):
             total = paging["totalCount"]
@@ -908,15 +1152,15 @@ def adaptive_policies(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
         if len(rows) < POLICY_PAGE_SIZE:
             break
         if not fresh:
-            logger.warning("prism: /policyTemplates/policies page=%s was all "
+            logger.warning("prism: /policyTemplates/policies/query page=%s was all "
                            "duplicates, stopping", page)
             break
     else:
-        logger.warning("prism: /policyTemplates/policies hit the %s-page backstop "
+        logger.warning("prism: /policyTemplates/policies/query hit the %s-page backstop "
                        "(%s policies) — the tenant may have more",
                        POLICY_PAGE_LIMIT, len(out))
     if total is not None and len(out) < total:
-        logger.warning("prism: /policyTemplates/policies walked %s of %s policies — "
+        logger.warning("prism: /policyTemplates/policies/query walked %s of %s policies — "
                        "set members beyond them will read as unresolved",
                        len(out), total)
     return out

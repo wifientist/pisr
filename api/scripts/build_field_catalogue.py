@@ -15,7 +15,8 @@ committed catalogue is what the app loads. Rerun it and commit the result:
     docker compose -f docker-compose.dev.yml run --rm --no-deps \\
       -v "$PWD:/repo" backend python /repo/api/scripts/build_field_catalogue.py
 
-It reads whatever single *.json sits in spec/. Everything here is stdlib.
+It reads the most recently modified *.json in spec/ — RUCKUS reships the spec
+with a dated name and the old one tends to be left beside it. Stdlib only.
 
 LEVELS. The catalogue is structured by level (venue / apgroup / network) so the
 multi-level recommendation model can grow into it. This build populates the
@@ -43,10 +44,10 @@ OUT = API / "baselines" / "field_catalogue.json"
 # model. Kept out of the curated default view but still emitted so "show
 # everything" can reach them.
 _DATA_ENDPOINTS = {
-    "wifiAvailableChannels", "channels",
-    "ledSettings", "lanPortSettings", "apModelAntennaTypeSettings",
+    "wifiAvailableChannels",
+    "apModelLedSettings", "apModelAntennaTypeSettings",
     "apModelExternalAntennaSettings", "apModelUsbPortSettings",
-    "apModelBandModeSettings", "apModelCapabilities", "apModels",
+    "apModelBandModeSettings", "apModelCapabilities",
 }
 
 
@@ -55,9 +56,10 @@ def _load_spec() -> dict:
     if not files:
         sys.exit(f"No spec JSON in {SPEC_DIR}. Drop the RUCKUS OpenAPI export "
                  "there (it is gitignored) and rerun.")
+    newest = max(files, key=lambda f: f.stat().st_mtime)
     if len(files) > 1:
-        print(f"note: {len(files)} json files in spec/; using {files[0].name}")
-    return json.loads(files[0].read_text(encoding="utf-8")), files[0].name
+        print(f"note: {len(files)} json files in spec/; using the newest, {newest.name}")
+    return json.loads(newest.read_text(encoding="utf-8")), newest.name
 
 
 def _resolver(spec: dict):
@@ -172,9 +174,32 @@ _EXTRA_ENDPOINTS = {
     "apRadioSettings": "apRadioSettings",
     "apMeshSettings": "apMeshSettings",
     "apManagementTrafficVlanSettings": "apManagementTrafficVlanSettings",
-    "radiusServerProfiles": "radiusServerProfiles",
     "venue": "",
 }
+
+# The settings `shape.config_card` reads off the venue's /venues/query row,
+# under the catalogue key `venueQuery`, since R1 retired the per-venue
+# endpoints that used to carry them (rogueApSettings, syslogSettings). The rest
+# of that row is inventory and counts, not settings, so only these are walked.
+_VENUE_QUERY_SETTINGS = ("rogueDetection", "syslogServer")
+
+
+def _venue_query_schema(spec: dict, resolve):
+    """The /venues/query row schema, cut to `_VENUE_QUERY_SETTINGS`, or None."""
+    op = (spec.get("paths", {}).get("/venues/query", {}) or {}).get("post")
+    if not op:
+        return None
+    sch = (op.get("responses", {}).get("200", {})
+           .get("content", {}).get("application/json", {}).get("schema", {}))
+    sch = resolve(sch["$ref"]) if "$ref" in sch else sch
+    # The spec describes the reply as the ROW, but tolerate the envelope too.
+    data = (sch.get("properties") or {}).get("data")
+    if data:
+        item = data.get("items") or {}
+        sch = resolve(item["$ref"]) if "$ref" in item else item
+    props = sch.get("properties") or {}
+    picked = {k: props[k] for k in _VENUE_QUERY_SETTINGS if k in props}
+    return {"type": "object", "properties": picked} if picked else None
 
 
 def _build_level(spec: dict, resolve, base: str, sources: dict, what: str) -> dict:
@@ -186,7 +211,8 @@ def _build_level(spec: dict, resolve, base: str, sources: dict, what: str) -> di
     endpoints = {}
     missing = []
     for ep_key, suffix in sources.items():
-        sch = _endpoint_schema(spec, resolve, suffix, base)
+        sch = (_venue_query_schema(spec, resolve) if ep_key == "venueQuery"
+               else _endpoint_schema(spec, resolve, suffix, base))
         if sch is None:
             missing.append((ep_key, suffix or "(object)"))
             continue
@@ -216,6 +242,7 @@ def build_venue_level(spec: dict, resolve) -> dict:
     # r1_path is both; the extras separate them for the venue object.
     sources = {r1_path: r1_path for r1_path in fetch_module.VENUE_CONFIG_SOURCES.values()}
     sources.update(_EXTRA_ENDPOINTS)
+    sources["venueQuery"] = None  # not a GET suffix; see _venue_query_schema
     return _build_level(spec, resolve, "/venues/{venueId}", sources, "venue")
 
 

@@ -103,7 +103,11 @@ async def build_report(r1, tenant_id: Optional[str], venue_id: str) -> Dict[str,
         "property": (fetch.property_config, (r1, tenant_id, venue_id)),
         "units": (fetch.property_units, (r1, tenant_id, venue_id)),
         "mgmtVlan": (fetch.ap_management_vlan, (r1, tenant_id, venue_id)),
-        "dhcpPools": (fetch.dhcp_pools, (r1, tenant_id, venue_id)),
+        "venueSummary": (fetch.venue_summary, (r1, tenant_id, venue_id)),
+        "dhcp": (fetch.dhcp_service, (r1, tenant_id, venue_id)),
+        "syslogProfiles": (fetch.syslog_profiles, (r1, tenant_id, venue_id)),
+        "snmpProfiles": (fetch.snmp_profiles, (r1, tenant_id, venue_id)),
+        "lanPortProfiles": (fetch.lan_port_profiles, (r1, tenant_id, venue_id)),
         "apGroups": (fetch.ap_groups, (r1, tenant_id, venue_id)),
         "radio": (fetch.radio_settings, (r1, tenant_id, venue_id)),
         "mesh": (fetch.mesh_settings, (r1, tenant_id, venue_id)),
@@ -172,7 +176,9 @@ async def build_report(r1, tenant_id: Optional[str], venue_id: str) -> Dict[str,
     raw: Dict[str, Any] = {}
     errors: Dict[str, str] = {}
     empty: Dict[str, Any] = {"venue": {}, "property": None, "units": {}, "mgmtVlan": None,
-             "dhcpPools": [], "apGroups": [], "radio": {}, "mesh": {}, "aps": [],
+             "venueSummary": {}, "dhcp": {"pools": [], "settings": None},
+             "syslogProfiles": None, "snmpProfiles": None, "lanPortProfiles": None,
+             "apGroups": [], "radio": {}, "mesh": {}, "aps": [],
              "apTotal": None,
              "switches": [], "ports": [], "clients": [], "wiredClients": [],
              "incidents": [], "radiusProfiles": [],
@@ -191,10 +197,37 @@ async def build_report(r1, tenant_id: Optional[str], venue_id: str) -> Dict[str,
         else:
             raw[key] = result
 
-    # Reassembled from the individual reads above, then scrubbed once.
-    raw["venueConfig"] = fetch.scrub_venue_config(
-        {key: raw.pop(f"venueConfig:{key}", None)
-         for key in fetch.VENUE_CONFIG_SOURCES})
+    raw["dhcpPools"] = raw["dhcp"]["pools"]
+    summary = raw["venueSummary"]
+    # GET /venues/{id} carries `tags` only when the venue has some; the query
+    # row's `tagList` is the same list. Either will do.
+    if not raw["venue"].get("tags") and summary.get("tagList"):
+        raw["venue"] = {**raw["venue"], "tags": summary["tagList"]}
+
+    # Reassembled from the individual reads above, plus the categories whose
+    # venue endpoint R1 retired and whose data now lives elsewhere (see the
+    # note under fetch.VENUE_CONFIG_SOURCES), then scrubbed once.
+    venue_config = {key: raw.pop(f"venueConfig:{key}", None)
+                    for key in fetch.VENUE_CONFIG_SOURCES}
+    dhcp_settings = raw["dhcp"]["settings"]
+    venue_config.update({
+        # None when the venue row did not come back, so the tab says "not
+        # returned" rather than showing a block that looks deliberately empty.
+        "rogueAp": ({"rogueDetection": summary.get("rogueDetection")}
+                    if summary else None),
+        "syslog": ({"syslogServer": summary.get("syslogServer")}
+                   if summary else None),
+        "syslogProfile": raw["syslogProfiles"],
+        "snmp": raw["snmpProfiles"],
+        "lanPorts": raw["lanPortProfiles"],
+        "dhcpServiceProfile": ({**(summary.get("dhcp") or {}), **(dhcp_settings or {})}
+                               if summary or dhcp_settings else None),
+        # What is installed, from the AP list this report already holds —
+        # GET /venues/{id}/apModels is deprecated and said nothing more.
+        "models": {"models": sorted({str(ap.get("model")) for ap in raw["aps"]
+                                     if ap.get("model")})},
+    })
+    raw["venueConfig"] = fetch.scrub_venue_config(venue_config)
 
     # Passphrase counts are a second, smaller fan-out: they need the pool list
     # from the round above, and only the pools this venue actually activates are
@@ -355,29 +388,35 @@ async def build_report(r1, tenant_id: Optional[str], venue_id: str) -> Dict[str,
         # GET or a query POST.
         "sources": [
             "GET /venues/{venueId}",
+            "POST /venues/query",
             "GET /venues/{venueId}/propertyConfigs",
             "GET /venues/{venueId}/units",
             "GET /venues/{venueId}/apManagementTrafficVlanSettings",
-            "GET /venues/{venueId}/dhcpPools",
-            "GET /venues/{venueId}/apGroups",
+            "POST /dhcpConfigServiceProfiles/query",
+            "GET /venues/{venueId}/dhcpConfigServiceProfiles/{profileId}",
+            "GET /venues/{venueId}/wifiDhcpPoolUsages",
+            "POST /venues/apGroups/query",
             "GET /venues/{venueId}/apRadioSettings",
             "GET /venues/{venueId}/apMeshSettings",
+            *(f"GET /venues/{{venueId}}/{path}"
+              for path in fetch.VENUE_CONFIG_SOURCES.values()),
+            "POST /syslogServerProfiles/query",
+            "POST /snmpAgentProfiles/query",
+            "POST /ethernetPortProfiles/query",
+            "POST /radiusServerProfiles/query",
             "POST /venues/aps/query",
             "POST /venues/switches/query",
             "POST /venues/switches/switchPorts/query",
             "POST /venues/switches/clients/query",
-            "POST /alarms/query",
-            "GET /venues/{venueId}/apLoadBalancingSettings",
-            "GET /venues/{venueId}/wifiAvailableChannels",
-            "GET /venues/{venueId}/apClientAdmissionControlSettings",
-            "GET /venues/{venueId}/apDirectedMulticastSettings",
-            "GET /venues/{venueId}/apSmartMonitorSettings",
-            "GET /venues/{venueId}/apModelBandModeSettings",
-            "GET /venues/{venueId}/apGroups/{groupId}",
-            "GET /venues/aps/{serialNumber}",
             "POST /venues/aps/clients/query",
+            "POST /alarms/query",
             "POST /wifiNetworks/query",
             "POST /venues/wifiNetworks/query",
+            "POST /dpskServices/query",
+            "GET /identityGroups",
+            "POST /policySets/query",
+            "POST /policyTemplates/policies/query",
+            "GET /radiusAttributeGroups",
             "POST /softGreProfiles/query",
             "POST /ipsecProfiles/query",
             "POST /tunnelServiceProfiles/query",

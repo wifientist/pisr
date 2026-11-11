@@ -333,8 +333,20 @@ async def get_config_detail(request: Request,
         for key in ("detail", *fetch_module.AP_GROUP_CONFIG_SOURCES):
             reads[("group", gid, key)] = (fetch_module.ap_group_config_one,
                                           r1, override, venue_id, gid, key)
+    # Several reads per AP since R1 split the AP object into sub-resources —
+    # see fetch.AP_CONFIG_SOURCES for why the obvious single successor is the
+    # one endpoint never to call. Serials come from R1's own AP list, and every
+    # suffix from a fixed table, so the path can never be the password object.
     for serial in serials:
-        reads[("ap", serial)] = (fetch_module.ap_config, r1, override, serial)
+        try:
+            require_id(serial, "serialNumber")
+        except HTTPException:
+            # From R1, not the caller, so not a 400 — but never interpolated.
+            logger.warning("prism: skipping AP config for a malformed serial")
+            continue
+        for key in fetch_module.AP_CONFIG_SOURCES:
+            reads[("ap", serial, key)] = (fetch_module.ap_config_one, r1, override,
+                                          venue_id, serial, key)
     for nid in capped_ids:
         reads[("network", nid)] = (fetch_module.network_config, r1, override, nid)
 
@@ -357,9 +369,20 @@ async def get_config_detail(request: Request,
         if tag[0] == "group":
             group_config[tag[1]][tag[2]] = result
         elif tag[0] == "ap":
-            ap_config[tag[1]] = result
+            ap_config.setdefault(tag[1], {})[tag[2]] = result
         else:
             network_config[tag[1]] = result
+
+    # Who each AP is comes from the AP list, not from its config: the per-AP
+    # sub-resources carry settings only. An AP every one of whose reads failed
+    # is left out, as a failed read of the old combined object was.
+    by_serial = {ap.get("serialNumber"): ap for ap in aps}
+    for serial, blocks in ap_config.items():
+        settings = {k: v for k, v in blocks.items() if v is not None}
+        ap = by_serial.get(serial) or {}
+        ap_config[serial] = ({"name": ap.get("name"), "model": ap.get("model"),
+                              "apGroupId": ap.get("apGroupId"), **settings}
+                             if settings else None)
 
     detail = shape_module.config_detail(groups, group_config, ap_config, len(aps),
                                         network_config, len(network_ids),

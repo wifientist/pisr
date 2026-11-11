@@ -38,13 +38,21 @@ class MspService:
         logger.debug(f"get_msp_ecs called on client: {self.client}")
         if self.client.ec_type != "MSP":
             return {"success": False, "error": "Unavailable for non-MSP clients."}
+        # POST /tenants/query, which RUCKUS names as the successor to the
+        # deprecated /mspecs/query. Same {data, totalCount} envelope and the same
+        # rows; verified 2026-11-11 to return an identical id set. The spec
+        # declares only a v2 media type for it, but it answers plain JSON. An
+        # explicit page size, because the successor pages where the old one did
+        # not — a page of ten would silently drop customers from the picker.
         body = {
-            'fields': ['check-all', 'id', 'name', 'tenantType', 'mspAdminCount', 'mspEcAdminCount'],
+            'fields': ['id', 'name', 'tenantType', 'mspAdminCount', 'mspEcAdminCount'],
             'sortField': 'name',
             'sortOrder': 'ASC',
-            'filters': {'tenantType': ['MSP_EC']}
+            'filters': {'tenantType': ['MSP_EC']},
+            'page': 1,
+            'pageSize': 1000,
         }
-        return self._json(self.client.post("/mspecs/query", payload=body), "the MSP-EC list")
+        return self._json(self.client.post("/tenants/query", payload=body), "the MSP-EC list")
 
     async def get_msp_tech_partners(self):
         if self.client.ec_type != "MSP":
