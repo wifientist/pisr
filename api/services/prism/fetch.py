@@ -951,6 +951,7 @@ def venue_activations(r1, tenant_id: Optional[str], venue_id: str) -> List[Dict[
 # page 0 is not an alias for page 1 here, unlike the client query. Verified
 # live 2026-08-26.
 DPSK_FIRST_PAGE = 1
+DPSK_POOL_PAGE_SIZE = 200
 
 # GET /identityGroups is 0-indexed and honours size; the query form does not.
 IDENTITY_GROUP_PAGE_SIZE = 100
@@ -973,10 +974,27 @@ def dpsk_pools(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
     `networkIds` on the pool is what makes venue scoping cheap: the alternative,
     GET /wifiNetworks/{id}/dpskServices, is one call per network, and a
     per-unit-SSID property has hundreds.
+
+    WALKED: 1-INDEXED (see DPSK_FIRST_PAGE) and the reply states
+    `totalPages`. It read one page of 200 until 2026-12-03, and a pool past
+    that is a venue whose DPSK reads as "not in use".
     """
-    body = {"page": DPSK_FIRST_PAGE, "pageSize": 200}
-    return _rows(_json(_post(r1, "/dpskServices/query", body, tenant_id),
-                       "/dpskServices/query", []))
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    for page in range(DPSK_FIRST_PAGE, DPSK_FIRST_PAGE + POLICY_PAGE_LIMIT):
+        payload = _json(_post(r1, "/dpskServices/query",
+                              {"page": page, "pageSize": DPSK_POOL_PAGE_SIZE}, tenant_id),
+                        f"/dpskServices/query page={page}", {})
+        rows = _rows(payload)
+        for row in rows:
+            if row.get("id") in seen:
+                continue
+            seen.add(row.get("id"))
+            out.append(row)
+        pages = payload.get("totalPages") if isinstance(payload, dict) else None
+        if len(rows) < DPSK_POOL_PAGE_SIZE or (isinstance(pages, int) and page >= pages):
+            break
+    return out
 
 
 def identity_groups_all(r1, tenant_id: Optional[str]) -> Dict[str, Any]:
@@ -1077,6 +1095,8 @@ def policy_sets(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
     returned exactly what the GET did (an empty body is accepted). 0-INDEXED.
     """
     out: List[Dict[str, Any]] = []
+    seen: set = set()
+    payload: Any = {}
     for page in range(POLICY_PAGE_LIMIT):
         # Sorted by NAME: this endpoint answers HTTP 500 to `sortField: id`,
         # which /policyTemplates/policies/query accepts (2026-11-11). A sort is
@@ -1086,9 +1106,17 @@ def policy_sets(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
                                "sortField": "name", "sortOrder": "ASC"}, tenant_id),
                         f"/policySets/query page={page}", {})
         rows = _rows(payload)
-        out.extend(rows)
+        for row in rows:
+            if row.get("id") in seen:
+                continue
+            seen.add(row.get("id"))
+            out.append(row)
         if len(rows) < POLICY_PAGE_SIZE:
             break
+    total = _paging_total(payload) if out else None
+    if total is not None and len(out) < total:
+        logger.warning("prism: /policySets/query walked %s of %s sets — a pool naming "
+                       "one of the rest will read as having no policy set", len(out), total)
     return out
 
 
@@ -1167,15 +1195,115 @@ def adaptive_policies(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
 
 
 def radius_attribute_groups(r1, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
-    """RADIUS attribute groups — the rate tiers a policy hands back on match."""
-    return _rows(_json(_get(r1, "/radiusAttributeGroups", tenant_id),
-                       "GET /radiusAttributeGroups", []))
+    """
+    RADIUS attribute groups — the rate tiers a policy hands back on match.
+
+    WALKED, because this list is what "does the group a policy names still
+    exist?" is answered against, and a short list answers it wrongly. The bare
+    `GET /radiusAttributeGroups` is a Spring page of TEN (`pageSize: 10`,
+    verified 2026-12-03) and this used to read only that page — so on a tenant
+    with an eleventh group every policy pointing past the first ten read as
+    `radiusGroupMissing`: "deleted" in the Identity tab and a `policy-chain`
+    warning for a group sitting in plain sight. One live tenant held exactly
+    ten.
+
+    POST /radiusAttributeGroups/query returns the same row shape (attribute
+    assignments included), is 0-INDEXED, and states `totalCount`.
+    """
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    total: Optional[int] = None
+    for page in range(POLICY_PAGE_LIMIT):
+        payload = _json(_post(r1, "/radiusAttributeGroups/query",
+                              {"page": page, "pageSize": POLICY_PAGE_SIZE,
+                               "sortField": "name", "sortOrder": "ASC"}, tenant_id),
+                        f"/radiusAttributeGroups/query page={page}", {})
+        if isinstance(payload, dict) and isinstance(payload.get("totalCount"), int):
+            total = payload["totalCount"]
+        rows = _rows(payload)
+        for row in rows:
+            gid = row.get("id")
+            if gid in seen:
+                continue
+            if gid:
+                seen.add(gid)
+            out.append(row)
+        if len(rows) < POLICY_PAGE_SIZE:
+            break
+    if total is not None and len(out) < total:
+        logger.warning("prism: /radiusAttributeGroups/query walked %s of %s groups — "
+                       "policies naming the rest will read as pointing at a deleted group",
+                       len(out), total)
+    return out
+
+
+def _paging_total(payload: Any) -> Optional[int]:
+    """`totalCount` from R1's `paging` envelope, or a Spring page's `totalElements`."""
+    if not isinstance(payload, dict):
+        return None
+    paging = payload.get("paging")
+    if isinstance(paging, dict) and isinstance(paging.get("totalCount"), int):
+        return paging["totalCount"]
+    for key in ("totalCount", "totalElements"):
+        if isinstance(payload.get(key), int):
+            return payload[key]
+    return None
+
+
+def _walk_get(r1, tenant_id: Optional[str], path: str, what: str, *,
+              size: int, key: str, params: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """
+    Every row of a 0-INDEXED paged GET that honours `page`/`size`, deduplicated
+    on `key`, checked against the total the reply states. Stops on a short
+    page, a page of nothing new, or the backstop.
+    """
+    out: List[Dict[str, Any]] = []
+    seen: set = set()
+    total: Optional[int] = None
+    for page in range(POLICY_PAGE_LIMIT):
+        payload = _json(_get(r1, path, tenant_id, {**(params or {}), "page": page, "size": size}),
+                        f"{what} page={page}", {})
+        stated = _paging_total(payload)
+        if stated is not None:
+            total = stated
+        rows = _rows(payload)
+        fresh = 0
+        for row in rows:
+            ident = row.get(key)
+            if ident is not None:
+                if ident in seen:
+                    continue
+                seen.add(ident)
+            out.append(row)
+            fresh += 1
+        if len(rows) < size or not fresh or (total is not None and len(out) >= total):
+            break
+    if total is not None and len(out) < total:
+        logger.warning("prism: %s walked %s of %s rows", what, len(out), total)
+    return out
+
+
+# A set's member list is capped at 2,000 rows a page whatever `size` asks for,
+# so a page under that cap is what keeps a short page meaning "the end".
+SET_MEMBER_PAGE_SIZE = 1000
 
 
 def policy_set_members(r1, tenant_id: Optional[str], set_id: str) -> List[Dict[str, Any]]:
-    """The policies in one set, with their evaluation priority."""
-    return _rows(_json(_get(r1, f"/policySets/{set_id}/prioritizedPolicies", tenant_id),
-                       f"prioritizedPolicies {set_id}", []))
+    """
+    The policies in one set, with their evaluation priority — EVERY one.
+
+    GET /policySets/{id}/prioritizedPolicies is paged though the spec lists no
+    page parameters: unasked, it returns at most 2,000, and a 2,032-policy
+    per-unit set came back 32 short (2026-12-03). Those 32 residents then
+    matched no policy in the trace and read as falling through to the pool's
+    default access — a fetch limit presented as a configuration fault. It
+    honours `page` (0-INDEXED) and `size`; sorted by priority so the pages are
+    stable and arrive in evaluation order. Verified complete twice over at two
+    page sizes.
+    """
+    return _walk_get(r1, tenant_id, f"/policySets/{set_id}/prioritizedPolicies",
+                     f"prioritizedPolicies {set_id}", size=SET_MEMBER_PAGE_SIZE,
+                     key="policyId", params={"sort": "priority,asc"})
 
 
 # ── identity trace (on demand, admin only) ───────────────────
@@ -1342,9 +1470,12 @@ def radius_group_assignments(r1, tenant_id: Optional[str], group_id: str) -> Lis
     """
     Raw assignment rows for a RADIUS attribute group.
 
-    Paginated at 10 and NOT a reference count — see the note above. Read only
-    to spot rows whose `externalAssignmentIdentifier` names a policy that no
-    longer exists.
+    NOT a reference count — see the note above. Read only to spot rows whose
+    `externalAssignmentIdentifier` names a policy that no longer exists.
+
+    WALKED. Unasked it pages at 10, and this read only that page until
+    2026-12-03 — so on a group behind 1,520 policies the orphan check looked at
+    ten rows. It honours `size` (0-INDEXED `page`), so a thousand at a time.
     """
-    return _rows(_json(_get(r1, f"/radiusAttributeGroups/{group_id}/assignments", tenant_id),
-                       f"radiusAttributeGroups/{group_id}/assignments", []))
+    return _walk_get(r1, tenant_id, f"/radiusAttributeGroups/{group_id}/assignments",
+                     f"radiusAttributeGroups/{group_id}/assignments", size=1000, key="id")
