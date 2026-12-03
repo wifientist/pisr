@@ -3188,6 +3188,219 @@ def scoped_policy_set_ids(pool_rows: List[Dict[str, Any]],
     return scoped
 
 
+# ── DPSK design: site-wide vs per-unit ───────────────────────
+#
+# Default access (`policyDefaultAccess` on the pool) is neither right nor wrong
+# on its own; it is right or wrong FOR A DESIGN.
+#
+#   site-wide  a handful of shared DPSK SSIDs. Every valid passphrase should
+#              get on; policies, if any, only hand back a tier. ACCEPT.
+#   per-unit   one SSID per unit, one policy per resident pinning their
+#              username to their SSID. A passphrase no policy matches — a typo
+#              in a username regex, a resident never given a policy — must be
+#              turned away, or it joins ANY SSID the pool backs, another unit's
+#              included. REJECT.
+#
+# A per-unit venue still carries three to five site-wide SSIDs (amenity, staff,
+# leasing office), so the threshold is a count of DPSK SSIDs here comfortably
+# above that, not "more than one". The page shows the detected mode and a
+# toggle; the report carries BOTH verdicts per pool so the toggle is a lens
+# with no re-poll, and the check judges the mode in force — detected, or the
+# `dpskMode` the caller asked for (the PDF passes the toggle's state).
+
+DPSK_MODES = ("site", "unit")
+PER_UNIT_SSID_THRESHOLD = 10
+
+
+def _verdict(role: str, default_access: Optional[bool], has_set: bool,
+             ssids_here: int) -> Dict[str, Any]:
+    """One pool's default access judged against the job it does in a design."""
+    expected = role == "site"  # True = ACCEPT
+    if not has_set:
+        if role == "unit":
+            # The worst per-unit state there is, and it passes every other
+            # check: no set means no per-resident policy CAN apply, so every
+            # passphrase joins every unit SSID — whatever default access says.
+            # Seen live (2026-12-03): a 54-SSID venue whose 55-policy set was
+            # attached to nothing.
+            return {"status": "warning", "expected": expected,
+                    "reason": f"No policy set is attached to this per-unit pool, so no "
+                              f"per-resident policy applies: any passphrase in it joins any "
+                              f"of the {ssids_here} SSID(s) it backs here."}
+        return {"status": "na", "expected": None,
+                "reason": "No policy set is attached, so there is no policy for a "
+                          "passphrase to miss and default access never applies."}
+    if default_access is None:
+        return {"status": "unknown", "expected": expected,
+                "reason": "R1 did not report this pool's default access."}
+    if default_access == expected:
+        return {"status": "ok", "expected": expected,
+                "reason": ("Accepts by default — every valid passphrase joins, and the "
+                           "set only decides which tier it gets."
+                           if expected else
+                           "Rejects by default — a passphrase joins only where a policy "
+                           "in the set places it.")}
+    if role == "unit":
+        return {"status": "warning", "expected": expected,
+                "reason": f"Accepts by default on a per-unit pool. A passphrase no policy "
+                          f"matches — a typo in a username regex, a resident never given a "
+                          f"policy — is not turned away: it can join any of the "
+                          f"{ssids_here} SSID(s) this pool backs here, other units' "
+                          f"included."}
+    return {"status": "warning", "expected": expected,
+            "reason": "Rejects by default on a site-wide pool. Every passphrase no policy "
+                      "matches is refused, so the set needs a catch-all policy (no "
+                      "username condition) — the identity trace shows anyone who falls "
+                      "through."}
+
+
+def dpsk_design(dpsk: Dict[str, Any],
+                raw_pools: List[Dict[str, Any]],
+                raw_groups: List[Dict[str, Any]],
+                sets: List[Dict[str, Any]],
+                policies: List[Dict[str, Any]],
+                set_members: Dict[str, List[Dict[str, Any]]],
+                radius_groups: List[Dict[str, Any]],
+                mode: Optional[str] = None) -> Dict[str, Any]:
+    """
+    How this venue's DPSK is built: which mode it looks like, how its pools map
+    onto policy sets, and whether each pool's default access suits the mode.
+
+    LAYOUT is read across the whole tenant, because "one global set scoped to
+    several DPSK services" and "one set per service" are both legitimate and
+    are told apart only by how many pools name the same set — most of them
+    possibly at other venues. A pool names its set three ways and all three
+    count: the pool's own `policySetId` (on the live row though not in the
+    spec), its identity group's, and the set's `externalAssignments` (which
+    R1 leaves empty on some sets the pool demonstrably points at).
+    """
+    pools = dpsk.get("pools") or []
+    ssids_here = len(dpsk.get("dpskSsids") or [])
+    if not pools:
+        return {"inUse": False, "detected": None, "mode": None, "overridden": False,
+                "threshold": PER_UNIT_SSID_THRESHOLD, "dpskSsidsHere": ssids_here,
+                "layout": "none", "pools": [], "sets": [], "unattachedSets": []}
+
+    detected = "unit" if ssids_here > PER_UNIT_SSID_THRESHOLD else "site"
+    applied = mode if mode in DPSK_MODES else detected
+
+    set_by_id = {s.get("id"): s for s in sets}
+    policy_by_id = {p.get("id"): p for p in policies}
+    radius_ids = {g.get("id") for g in radius_groups}
+    access_by_pool = {p.get("id"): p.get("policyDefaultAccess") for p in raw_pools}
+
+    # Every pool on the tenant that names each set, by any of the three links.
+    pools_by_set: Dict[str, set] = defaultdict(set)
+    for pool in raw_pools:
+        if pool.get("policySetId"):
+            pools_by_set[pool["policySetId"]].add(pool.get("id"))
+    for group in raw_groups:
+        if group.get("policySetId") and group.get("dpskPoolId"):
+            pools_by_set[group["policySetId"]].add(group["dpskPoolId"])
+    known_pools = {p.get("id") for p in raw_pools}
+    for policy_set in sets:
+        for assignment in policy_set.get("externalAssignments") or []:
+            for pid in _assignment_identity_ids(assignment):
+                if pid in known_pools:
+                    pools_by_set[policy_set.get("id")].add(pid)
+
+    def set_of(row: Dict[str, Any]) -> Optional[str]:
+        if row.get("policySetId"):
+            return row["policySetId"]
+        for group in row.get("identityGroups") or []:
+            if group.get("policySetId"):
+                return group["policySetId"]
+        for sid, members in pools_by_set.items():
+            if row.get("id") in members:
+                return sid
+        return None
+
+    # Which pool carries the unit SSIDs. Those over the threshold, or — when
+    # the reader has toggled a small venue to per-unit — the pool backing the
+    # most SSIDs here. The others are the shared SSIDs every per-unit venue
+    # also has, and are judged as site-wide pools in either mode.
+    over = {row["id"] for row in pools if row.get("networksHere", 0) > PER_UNIT_SSID_THRESHOLD}
+    if not over:
+        most = max(row.get("networksHere", 0) for row in pools)
+        over = {row["id"] for row in pools if most and row.get("networksHere", 0) == most}
+
+    pool_out = []
+    for row in pools:
+        sid = set_of(row)
+        members = set_members.get(sid) or [] if sid else []
+        member_policies = [policy_by_id[m["policyId"]] for m in members
+                           if m.get("policyId") in policy_by_id]
+        targets = {p.get("onMatchResponse") for p in member_policies if p.get("onMatchResponse")}
+        here = int(row.get("networksHere") or 0)
+        access = row.get("policyDefaultAccess")
+        roles = {"site": "site", "unit": "unit" if row["id"] in over else "site"}
+        pool_out.append({
+            "id": row["id"],
+            "name": row.get("name"),
+            "ssidsHere": here,
+            "setId": sid,
+            "setName": (set_by_id.get(sid) or {}).get("name") if sid else None,
+            "setPoolsOnTenant": len(pools_by_set.get(sid) or ()) if sid else 0,
+            "policyCount": len(members),
+            "radiusGroupCount": len(targets & radius_ids),
+            "policiesWithoutRadius": sum(1 for p in member_policies
+                                         if not p.get("onMatchResponse")),
+            "policiesWithMissingRadius": sum(1 for p in member_policies
+                                             if p.get("onMatchResponse")
+                                             and p["onMatchResponse"] not in radius_ids),
+            "defaultAccess": access,
+            "roles": roles,
+            "verdicts": {m: _verdict(roles[m], access, bool(sid), here) for m in DPSK_MODES},
+        })
+
+    set_out = []
+    for sid in sorted({p["setId"] for p in pool_out if p["setId"]}):
+        tenant_pools = pools_by_set.get(sid) or set()
+        accesses = {access_by_pool.get(pid) for pid in tenant_pools} - {None}
+        set_out.append({
+            "id": sid,
+            "name": (set_by_id.get(sid) or {}).get("name"),
+            "poolsHere": sorted(p["name"] or p["id"] for p in pool_out if p["setId"] == sid),
+            "poolsOnTenant": len(tenant_pools),
+            # One set behind pools that disagree on default access: the same
+            # miss is a fall-through on one pool and a refusal on the next.
+            "defaultAccessMixed": len(accesses) > 1,
+        })
+
+    # Sets nothing on the tenant uses — no pool, no identity group, and R1's own
+    # assignment count at zero. A per-unit build whose set never got attached
+    # leaves its policies here, which is why the card names them.
+    unattached = sorted(
+        ({"id": sid, "name": s.get("name"), "policyCount": s.get("mappedPolicyCount")}
+         for s in sets for sid in [s.get("id")]
+         if sid and not pools_by_set.get(sid) and not s.get("assignmentCount")
+         and not s.get("externalAssignments")),
+        key=lambda row: -(row["policyCount"] or 0))
+
+    with_set = [p for p in pool_out if p["setId"]]
+    if not with_set:
+        layout = "none"
+    elif all(p["setPoolsOnTenant"] > 1 for p in with_set):
+        layout = "shared"
+    elif all(p["setPoolsOnTenant"] <= 1 for p in with_set):
+        layout = "per-pool"
+    else:
+        layout = "mixed"
+
+    return {
+        "inUse": True,
+        "detected": detected,
+        "mode": applied,
+        "overridden": applied != detected,
+        "threshold": PER_UNIT_SSID_THRESHOLD,
+        "dpskSsidsHere": ssids_here,
+        "layout": layout,
+        "pools": pool_out,
+        "sets": set_out,
+        "unattachedSets": unattached,
+    }
+
+
 def _rate_limits(group: Dict[str, Any]) -> List[Dict[str, Any]]:
     """
     The rate tier a RADIUS attribute group hands back, in readable units.
@@ -3271,6 +3484,9 @@ def policy_card(pool_rows: List[Dict[str, Any]],
                 "conditions": policy.get("conditionsCount"),
                 "radiusGroup": (radius or {}).get("name"),
                 "radiusGroupMissing": bool(policy.get("onMatchResponse")) and radius is None,
+                # No group named at all. R1 then hands back the tenant default,
+                # which works but is never what a per-tier design meant.
+                "radiusGroupUnset": not policy.get("onMatchResponse"),
                 "rateLimits": _rate_limits(radius) if radius else [],
             })
         resolved.sort(key=lambda row: (row["priority"] if row["priority"] is not None else 9999))

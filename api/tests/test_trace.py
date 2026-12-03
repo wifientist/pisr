@@ -40,8 +40,12 @@ def _venue(users, policies, *, default_access=True, activated=("net-101", "net-1
         scoped_set_ids={SET},
         set_members={SET: [{"policyId": pid, "priority": i + 1}
                            for i, (pid, _, _) in enumerate(policies)]},
-        policies=[{"id": pid, "name": name, "conditionsCount": len(conds)}
+        # Every policy hands back a tier, as a finished build does; the tests
+        # about a missing or unset group take it away.
+        policies=[{"id": pid, "name": name, "conditionsCount": len(conds),
+                   "onMatchResponse": "rg-default"}
                   for pid, name, conds in policies],
+        radius_groups=[{"id": "rg-default", "name": "Default tier"}],
         conditions={pid: conds for pid, _, conds in policies},
         conditions_wanted=len(policies),
         networks=[{"id": "net-101", "ssid": "unit101"}, {"id": "net-102", "ssid": "unit102"},
@@ -156,7 +160,7 @@ def test_identity_description_group_and_radius_group():
         {"id": "id-2", "name": "unit102", "description": "", "dpskGuid": "pp-2"},
     ]}}
     venue["policies"][0]["onMatchResponse"] = "rg-1"
-    venue["radius_groups"] = [{"id": "rg-1", "name": "100 Mbps", "attributeAssignments": [
+    venue["radius_groups"] = venue["radius_groups"] + [{"id": "rg-1", "name": "100 Mbps", "attributeAssignments": [
         {"attributeName": "WISPr-Bandwidth-Max-Down", "dataType": "INTEGER",
          "attributeValue": "100000000"}]}]
     out = trace.identity_trace(**venue)
@@ -167,7 +171,7 @@ def test_identity_description_group_and_radius_group():
     policy = out["policies"]["p101"]
     assert policy["radiusGroup"] == "100 Mbps"
     assert policy["rateLimits"][0]["mbps"] == 100.0
-    assert out["policies"]["p102"]["radiusGroup"] is None
+    assert out["policies"]["p102"]["radiusGroup"] == "Default tier"
 
 
 def test_vlan_precedence_passphrase_then_identity_then_network():
@@ -245,6 +249,20 @@ def test_unmatched_user_network_comes_from_the_policy_named_for_them():
     assert "regex-typo" in row["issues"]
     assert _vlan(row) == ([102], "network")
     assert row["vlan"]["basis"] == "named-policy"
+
+
+def test_policy_with_no_radius_group_warns():
+    venue = _venue(["unit101"], [_unit(101)])
+    venue["policies"][0].pop("onMatchResponse")
+    row = _row(trace.identity_trace(**venue), "unit101")
+    assert row["issues"] == ["no-radius"] and row["status"] == "warning", row
+
+
+def test_policy_naming_a_deleted_radius_group_warns():
+    venue = _venue(["unit101"], [_unit(101)])
+    venue["policies"][0]["onMatchResponse"] = "rg-gone"
+    row = _row(trace.identity_trace(**venue), "unit101")
+    assert row["issues"] == ["radius-missing"], row
 
 
 def test_every_issue_has_a_known_severity():

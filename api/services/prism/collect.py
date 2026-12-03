@@ -94,7 +94,8 @@ def _ap_counts(aggregated) -> Optional[Dict[str, int]]:
     return {"total": total, "online": online, "offline": offline, "byStatus": buckets}
 
 
-async def build_report(r1, tenant_id: Optional[str], venue_id: str) -> Dict[str, Any]:
+async def build_report(r1, tenant_id: Optional[str], venue_id: str,
+                       dpsk_mode: Optional[str] = None) -> Dict[str, Any]:
     """One poll of one venue. Every read runs concurrently; nothing is cached."""
     started = time.time()
 
@@ -306,6 +307,14 @@ async def build_report(r1, tenant_id: Optional[str], venue_id: str) -> Dict[str,
         dpsk["pools"], dpsk.get("otherIdentityGroups") or [], raw["policySets"],
         raw["policies"], raw["radiusGroups"], set_members, group_assignments)
 
+    # Which DPSK design this looks like, and each pool's default access judged
+    # against it. `dpsk_mode` is the reader's toggle (the PDF passes it), and
+    # None means the detected mode.
+    dpsk["design"] = shape.dpsk_design(
+        dpsk, raw["dpskPools"], (raw["identityGroups"] or {}).get("rows") or [],
+        raw["policySets"], raw["policies"], set_members, raw["radiusGroups"],
+        dpsk_mode)
+
     report: Dict[str, Any] = {
         "venue": shape.venue_card(raw["venue"], raw["property"], raw["units"],
                                   raw["mgmtVlan"], raw["radio"], raw["mesh"]),
@@ -416,7 +425,7 @@ async def build_report(r1, tenant_id: Optional[str], venue_id: str) -> Dict[str,
             "GET /identityGroups",
             "POST /policySets/query",
             "POST /policyTemplates/policies/query",
-            "GET /radiusAttributeGroups",
+            "POST /radiusAttributeGroups/query",
             "POST /softGreProfiles/query",
             "POST /ipsecProfiles/query",
             "POST /tunnelServiceProfiles/query",

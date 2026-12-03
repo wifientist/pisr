@@ -638,6 +638,17 @@
 {% if visible_tab('identity') %}
 <h2>Identity &amp; policy</h2>
 {% if dpsk.inUse %}
+  {% if identity.design.inUse and visible('identity.dpsk-design') %}
+  <h3>{{ identity.design.title }}</h3>
+  <p class="note">{{ identity.design.subtitle }}</p>
+  <table>
+    <thead><tr>{% for c in identity.design.table.columns %}<th>{{ c }}</th>{% endfor %}</tr></thead>
+    <tbody>{% for row in identity.design.table.rows %}
+      <tr>{% for cell in row %}<td>{{ cell }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+  </table>
+  {% for line in identity.design.mixedSets %}<p class="note">{{ line }}</p>{% endfor %}
+  {% endif %}
+
   {% if visible('identity.dpsk-pools') %}
   <h3>DPSK pools</h3>
   <table>

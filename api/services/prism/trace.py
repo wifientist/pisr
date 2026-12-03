@@ -59,6 +59,10 @@ ISSUES: Dict[str, Tuple[str, str]] = {
     "shadowed": ("warning", "More than one policy matches — the lower-priority ones never apply"),
     "no-ssid-condition": ("note", "Policy has no SSID condition — it applies on every SSID"),
     "no-aps": ("warning", "Network is activated only on AP groups with no APs"),
+    # The policy this user lands on hands back no tier of its own. R1 falls
+    # back to the default group, which works and is never what was meant.
+    "radius-missing": ("warning", "Matched policy names a RADIUS attribute group that does not exist"),
+    "no-radius": ("warning", "Matched policy has no RADIUS attribute group — the default applies"),
     "conditions-unread": ("unknown", "Policy conditions could not be read"),
     "regex-invalid": ("unknown", "A regex could not be evaluated here"),
 }
@@ -280,6 +284,7 @@ def identity_trace(*,
                 # The RADIUS attribute group the policy hands back on match —
                 # the rate tier this user actually gets.
                 "radiusGroup": (radius or {}).get("name"),
+                "radiusGroupId": radius_id,
                 "radiusGroupMissing": bool(radius_id) and radius is None,
                 "rateLimits": _rate_limits(radius) if radius else [],
                 # A RADIUS group can hand back a VLAN itself. Surfaced, not
@@ -456,6 +461,10 @@ def identity_trace(*,
             winner = row["policyId"]
             if winner:
                 p = policy_out[winner]
+                if p["radiusGroupMissing"]:
+                    issues.append("radius-missing")
+                elif not p["radiusGroupId"]:
+                    issues.append("no-radius")
                 if p["ssidRegex"]:
                     hits, unevaluable = networks_for(p["ssidRegex"])
                     if unevaluable and not hits:

@@ -894,6 +894,64 @@ def check_dpsk_identity_groups(report: Dict[str, Any]) -> Dict[str, Any]:
                       "passphrases": row["passphraseCount"]} for row in pools])
 
 
+def check_dpsk_default_access(report: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Each DPSK pool's default access suits the design the venue is built as.
+
+    Neither ACCEPT nor REJECT is a fault on its own. A per-unit pool must
+    REJECT, or a passphrase no policy matches joins any unit's SSID; a
+    site-wide pool should ACCEPT, or everyone without a matching policy is
+    refused. The mode is detected from the DPSK SSID count (see
+    shape.dpsk_design) unless the reader set it, and the finding says which.
+    """
+    design = (report.get("dpsk") or {}).get("design") or {}
+    title = "DPSK default access suits the design"
+    if not design.get("inUse"):
+        return _finding("dpsk-default-access", title, "skipped",
+                        "This venue does not use DPSK.")
+    mode = design["mode"]
+    label = "per-unit" if mode == "unit" else "site-wide"
+    how = (f"set by the reader (detected: "
+           f"{'per-unit' if design['detected'] == 'unit' else 'site-wide'})"
+           if design.get("overridden") else
+           f"detected — {design['dpskSsidsHere']} DPSK SSID(s) here, per-unit above "
+           f"{design['threshold']}")
+    judged = [p for p in design["pools"] if p["verdicts"][mode]["status"] != "na"]
+    if not judged:
+        return _finding("dpsk-default-access", title, "skipped",
+                        f"Judged as {label}: no DPSK pool here has a policy set, so "
+                        f"default access never applies.")
+
+    def access(value):
+        return "—" if value is None else "accept" if value else "reject"
+
+    rows = [{"pool": p["name"],
+             "role": "per-unit" if p["roles"][mode] == "unit" else "site-wide",
+             "ssidsHere": p["ssidsHere"],
+             "policySet": p["setName"] or ("none" if not p["setId"] else p["setId"]),
+             "defaultAccess": access(p["defaultAccess"]),
+             "expected": access(p["verdicts"][mode]["expected"])}
+            for p in judged]
+    bad = [p for p in judged if p["verdicts"][mode]["status"] == "warning"]
+    if bad:
+        spare = design.get("unattachedSets") or []
+        tail = (" The tenant has policy set(s) attached to nothing: "
+                + ", ".join(f"{s['name']} ({s['policyCount']} policies)" for s in spare[:3])
+                + "." if spare and any(not p["setId"] for p in bad) else "")
+        return _finding("dpsk-default-access", title, "warning",
+                        f"Judged as {label} ({how}). "
+                        + " ".join(f"{p['name']}: {p['verdicts'][mode]['reason']}"
+                                   for p in bad) + tail,
+                        headline=(f"{len(bad)} per-unit DPSK pool(s) have no policy set "
+                                  f"attached" if all(not p["setId"] for p in bad) else
+                                  f"{len(bad)} DPSK pool(s) have the wrong default access "
+                                  f"for a {label} design"),
+                        evidence=[r for r, p in zip(rows, judged) if p in bad])
+    return _finding("dpsk-default-access", title, "ok",
+                    f"Judged as {label} ({how}): every pool with a policy set has the "
+                    f"default access that design needs.", rows)
+
+
 # ── adaptive policy ──────────────────────────────────────────
 
 def check_policy_chain_resolves(report: Dict[str, Any]) -> Dict[str, Any]:
@@ -924,19 +982,31 @@ def check_policy_chain_resolves(report: Dict[str, Any]) -> Dict[str, Any]:
         for row in policy["sets"] for member in row["policies"]
         if member.get("radiusGroupMissing")
     ]
-    if dangling or missing_radius:
+    # No group named at all. R1 falls back to the tenant default, so the client
+    # is served — but on a tier nobody chose for this policy.
+    unset_radius = [
+        {"issue": "no RADIUS group set", "set": row["name"], "policy": member["policy"]}
+        for row in policy["sets"] for member in row["policies"]
+        if member.get("radiusGroupUnset")
+    ]
+    if dangling or missing_radius or unset_radius:
         parts = []
         if dangling:
             parts.append(f"{len(dangling)} policy id(s) in a set no longer exist")
         if missing_radius:
             parts.append(f"{len(missing_radius)} policy/policies point at a RADIUS "
                          f"attribute group that is gone")
+        if unset_radius:
+            parts.append(f"{len(unset_radius)} policy/policies name no RADIUS attribute "
+                         f"group and fall back to the default")
+        broken = len(dangling) + len(missing_radius)
+        headline = (f"{broken} broken link(s) in the adaptive policy chain" if broken else
+                    f"{len(unset_radius)} adaptive policy/policies have no RADIUS group")
         return _finding("policy-chain", "Adaptive policy chain resolves", "warning",
-                        " and ".join(parts) + ". Traffic matching those rules gets no "
-                        "rate tier applied.",
-                        headline=f"{len(dangling) + len(missing_radius)} broken link(s) "
-                                 f"in the adaptive policy chain",
-                        evidence=missing_radius + dangling)
+                        " and ".join(parts) + ". Traffic matching those rules does not "
+                        "get the rate tier the policy was built to hand back.",
+                        headline=headline,
+                        evidence=missing_radius + dangling + unset_radius)
 
     total = sum(len(row["policies"]) for row in policy["sets"])
     return _finding("policy-chain", "Adaptive policy chain resolves", "ok",
@@ -1300,6 +1370,7 @@ CHECKS: List[Callable[[Dict[str, Any]], Dict[str, Any]]] = [
     check_radius_group_orphans,
     check_dpsk_pool_has_passphrases,
     check_dpsk_identity_groups,
+    check_dpsk_default_access,
     check_24ghz_channel_plan,
     check_ap_placement,
     check_floorplans,

@@ -102,6 +102,7 @@ CHECK_CATEGORY: Dict[str, str] = {
     "dpsk-in-use": "identity",
     "dpsk-passphrases": "identity",
     "dpsk-identity-groups": "identity",
+    "dpsk-default-access": "identity",
     "policy-chain": "identity",
     "policy-set-empty": "identity",
     "radius-group-orphans": "identity",

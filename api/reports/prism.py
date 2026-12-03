@@ -485,6 +485,7 @@ def _dpsk_sections(dpsk: Dict[str, Any], policy: Dict[str, Any]) -> Dict[str, An
                 [[_dash(m.get("priority")), _dash(m.get("policy")), _dash(m.get("policyType")),
                   _dash(m.get("conditions")),
                   "missing — group deleted" if m.get("radiusGroupMissing")
+                  else "none set — default applies" if m.get("radiusGroupUnset")
                   else _dash(m.get("radiusGroup")),
                   _dash([f"{r['mbps']} Mbps" for r in m.get("rateLimits") or [] if r.get("mbps")])]
                  for m in row.get("policies") or []]),
@@ -498,7 +499,77 @@ def _dpsk_sections(dpsk: Dict[str, Any], policy: Dict[str, Any]) -> Dict[str, An
           _dash(g.get("orphanedAssignments")) if g.get("orphanedAssignments") else "—"]
          for g in policy.get("radiusGroups") or []])
 
-    return {"pools": pools, "groups": groups, "policySets": policy_sets, "radius": radius}
+    return {"pools": pools, "groups": groups, "policySets": policy_sets, "radius": radius,
+            "design": _dpsk_design(dpsk.get("design") or {})}
+
+
+_DPSK_MODE_LABEL = {"site": "Site-wide DPSK", "unit": "Per-unit DPSK"}
+_DPSK_LAYOUT_LABEL = {
+    "shared": "One policy set shared across several DPSK services",
+    "per-pool": "One policy set per DPSK service",
+    "mixed": "Mixed — some DPSK services share a set, some have their own",
+    "none": "No policy set attached to any DPSK service here",
+}
+
+
+def _dpsk_design(design: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    The Identity tab's design card, judged in the mode the report was built
+    for — the reader's toggle when the PDF was asked for one. Says which, so a
+    printed "per-unit" is never mistaken for what PRISM detected.
+    """
+    if not design.get("inUse"):
+        return {"inUse": False}
+    mode = design.get("mode")
+
+    def access(value):
+        return "—" if value is None else "ACCEPT" if value else "REJECT"
+
+    rows = []
+    for p in design.get("pools") or []:
+        verdict = (p.get("verdicts") or {}).get(mode) or {}
+        gaps = ", ".join(x for x in (
+            f"{p['policiesWithoutRadius']} with none" if p.get("policiesWithoutRadius") else "",
+            f"{p['policiesWithMissingRadius']} deleted" if p.get("policiesWithMissingRadius") else "",
+        ) if x)
+        rows.append([
+            _dash(p.get("name")),
+            "unit SSIDs" if (p.get("roles") or {}).get(mode) == "unit" else "shared SSIDs",
+            _dash(p.get("ssidsHere")),
+            (f"{p.get('setName') or p.get('setId')}"
+             + (f" · shared by {p['setPoolsOnTenant']} services"
+                if p.get("setPoolsOnTenant", 0) > 1 else "")) if p.get("setId") else "none",
+            _dash(p.get("policyCount")) if p.get("setId") else "—",
+            (f"{p.get('radiusGroupCount')}" + (f" · {gaps}" if gaps else "")) if p.get("setId") else "—",
+            access(p.get("defaultAccess"))
+            + (f" (expects {access(verdict.get('expected'))})"
+               if verdict.get("status") == "warning" else ""),
+            _dash(verdict.get("reason")),
+        ])
+    detected = _DPSK_MODE_LABEL.get(design.get("detected"), "—")
+    return {
+        "inUse": True,
+        "title": f"DPSK design — {_DPSK_MODE_LABEL.get(mode, '—')}",
+        "subtitle": (f"Chosen by the reader; PRISM detected {detected}."
+                     if design.get("overridden") else
+                     f"Detected: {design.get('dpskSsidsHere')} DPSK SSID(s) here — more than "
+                     f"{design.get('threshold')} reads as per-unit.")
+                    + " " + _DPSK_LAYOUT_LABEL.get(design.get("layout"), ""),
+        "table": _table(["DPSK service", "Serves", "SSIDs here", "Policy set", "Policies",
+                         "RADIUS groups", "Default access", "Verdict"], rows),
+        "mixedSets": [f"Policy set {s.get('name') or s.get('id')} sits behind "
+                      f"{s.get('poolsOnTenant')} DPSK services on this tenant that disagree "
+                      f"on default access."
+                      for s in design.get("sets") or [] if s.get("defaultAccessMixed")]
+                     + ([("Policy set(s) on this tenant attached to no DPSK service: "
+                          + ", ".join(f"{s.get('name') or s.get('id')} "
+                                      f"({s.get('policyCount')} policies)"
+                                      for s in design["unattachedSets"][:5]) + ".")]
+                        if design.get("unattachedSets") and any(
+                            not p.get("setId")
+                            and ((p.get("verdicts") or {}).get(mode) or {}).get("status") == "warning"
+                            for p in design.get("pools") or []) else []),
+    }
 
 
 def build_context(report: Dict[str, Any], controller_name: str,

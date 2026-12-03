@@ -609,6 +609,15 @@ SECTIONS: Tuple[Section, ...] = (
         checks=("dpsk-in-use",),
     ),
     Section(
+        id="identity.dpsk-design",
+        label="DPSK design",
+        tab="identity",
+        hint="Site-wide or per-unit, how pools map to policy sets, and whether each "
+             "pool's default access suits the design.",
+        paths=("dpsk.design",),
+        checks=("dpsk-default-access",),
+    ),
+    Section(
         id="identity.dpsk-pools",
         label="DPSK pools",
         tab="identity",
@@ -715,6 +724,7 @@ _ACRONYMS = {"ap": "AP", "aps": "APs", "poe": "PoE", "dpsk": "DPSK",
 _CHECK_LABELS = {
     "aps-online": "APs offline",
     "switches-online": "Switches offline",
+    "dpsk-default-access": "DPSK default access wrong for design",
 }
 
 

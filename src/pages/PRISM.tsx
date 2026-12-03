@@ -154,6 +154,7 @@ export const SECTION_IDS = [
   "config.venue-summary",
   "devices.aps",
   "devices.switches",
+  "identity.dpsk-design",
   "identity.dpsk-pools",
   "identity.dpsk-summary",
   "identity.other-groups",
@@ -566,6 +567,10 @@ export default function PRISM() {
   // and passed, not just the exceptions; the button collapses them to the
   // failures when the reader only wants the exceptions.
   const [showPasses, setShowPasses] = useState(true);
+  // The Identity tab's site-wide / per-unit toggle. null = the mode the report
+  // detected; set, it is a lens over that tab and is passed to the PDF so the
+  // download judges the design the reader chose. Reset with every new report.
+  const [dpskMode, setDpskMode] = useState<"site" | "unit" | null>(null);
 
   const base = `${API_BASE_URL}/prism/${activeControllerId}`;
 
@@ -609,8 +614,9 @@ export default function PRISM() {
     setExporting(true);
     setError("");
     try {
-      const res = await apiFetch(`${base}/report.pdf${qs({ venue_id: venue.id })}`,
-                                 { credentials: "include" });
+      const res = await apiFetch(
+        `${base}/report.pdf${qs({ venue_id: venue.id, ...(dpskMode ? { dpskMode } : {}) })}`,
+        { credentials: "include" });
       if (!res.ok) {
         const detail = await res.json().catch(() => ({}));
         throw new Error(detail.detail || `Export failed (HTTP ${res.status})`);
@@ -628,7 +634,7 @@ export default function PRISM() {
     } finally {
       setExporting(false);
     }
-  }, [venue, base, qs]);
+  }, [venue, base, qs, dpskMode]);
 
   const poll = useCallback(async (target: VenueRow) => {
     setPolling(true);
@@ -637,6 +643,7 @@ export default function PRISM() {
       const res = await apiFetch(`${base}/report${qs({ venue_id: target.id })}`, { credentials: "include" });
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`);
       setReport(await res.json());
+      setDpskMode(null);
     } catch (err: any) {
       setError(err.message || "Could not build the report");
     } finally {
@@ -920,7 +927,8 @@ export default function PRISM() {
           {tab === "wired" && <Wired report={report} />}
           {tab === "poe" && <Poe report={report} />}
           {tab === "addressing" && <Addressing report={report} />}
-          {tab === "identity" && <Dpsk report={report} base={base} qs={qs} />}
+          {tab === "identity" && <Dpsk report={report} base={base} qs={qs}
+                                       dpskMode={dpskMode} setDpskMode={setDpskMode} />}
           {tab === "devices" && (
             <Devices report={report} filter={deviceFilter} onFilter={setDeviceFilter} />
           )}
@@ -3502,6 +3510,135 @@ function Addressing({ report }: { report: any }) {
 }
 
 
+const DPSK_MODE_LABEL: Record<string, string> = { site: "Site-wide DPSK", unit: "Per-unit DPSK" };
+const ACCESS = (v: boolean | null | undefined) =>
+  v === null || v === undefined ? "—" : v ? "ACCEPT" : "REJECT";
+
+/**
+ * Site-wide vs per-unit, always on screen at the top of the Identity tab.
+ *
+ * The report detects the mode (more than `threshold` DPSK SSIDs here is
+ * per-unit) and carries BOTH verdicts for every pool, so the toggle is a lens
+ * with no re-poll. What it cannot re-judge is the Verification card and the
+ * punch list, which were built server-side for the mode in force — so when
+ * the reader flips it, the card says so, and the PDF follows the toggle.
+ */
+function DpskDesign({ design, mode, onMode }: {
+  design: any; mode: "site" | "unit"; onMode: (mode: "site" | "unit") => void;
+}) {
+  if (!design?.inUse) return null;
+  const pools: any[] = design.pools || [];
+  const flagged = pools.filter((p) => p.verdicts?.[mode]?.status === "warning");
+  const layout: Record<string, string> = {
+    shared: "One policy set shared across several DPSK services",
+    "per-pool": "One policy set per DPSK service",
+    mixed: "Mixed — some DPSK services share a set, some have their own",
+    none: "No policy set attached to any DPSK service here",
+  };
+  const tone: Record<string, string> = {
+    ok: "text-green-700", warning: "text-amber-800 font-medium",
+    unknown: "text-gray-500", na: "text-gray-400",
+  };
+  return (
+    <Card id="identity.dpsk-design" title="DPSK design" icon={<Key size={17} className="text-gray-400" />}
+          hint={`Detected: ${DPSK_MODE_LABEL[design.detected]} — ${design.dpskSsidsHere} DPSK ` +
+                `SSID(s) here; more than ${design.threshold} reads as per-unit.`}
+          right={
+            <div className="inline-flex shrink-0 rounded-md border border-gray-300 overflow-hidden text-sm"
+                 role="group" aria-label="DPSK design">
+              {(["site", "unit"] as const).map((m) => (
+                <button key={m} onClick={() => onMode(m)} aria-pressed={mode === m}
+                        className={`px-3 py-1.5 whitespace-nowrap ${mode === m
+                          ? "bg-blue-600 text-white" : "bg-white text-gray-700 hover:bg-gray-50"}`}>
+                  {DPSK_MODE_LABEL[m]}
+                  {design.detected === m && <span className="ml-1 text-xs opacity-75">(auto)</span>}
+                </button>
+              ))}
+            </div>
+          }>
+      <p className="text-sm text-gray-700 mb-1">
+        {mode === "unit"
+          ? "Per-unit: the pool behind the unit SSIDs should REJECT by default, so a passphrase " +
+            "joins only the SSID its policy names. Pools behind the shared SSIDs should ACCEPT."
+          : "Site-wide: every pool should ACCEPT by default — a valid passphrase joins, and " +
+            "the policy set only decides which tier it gets."}
+      </p>
+      <p className="text-sm text-gray-700 mb-3">
+        <span className="text-gray-500">Policy sets: </span>{layout[design.layout] || design.layout}
+      </p>
+      {mode !== design.detected && (
+        <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-3 py-2 mb-3">
+          Viewing as {DPSK_MODE_LABEL[mode]}. Verification and the punch list judged this venue
+          as {DPSK_MODE_LABEL[design.mode]}; the PDF download follows this toggle.
+        </p>
+      )}
+      <MiniTable
+        maxHeight="18rem"
+        columns={[
+          { key: "name", header: "DPSK service" },
+          { key: "role", header: "Serves" },
+          { key: "ssidsHere", header: "SSIDs here" },
+          { key: "set", header: "Policy set" },
+          { key: "policyCount", header: "Policies" },
+          { key: "radius", header: "RADIUS groups" },
+          { key: "access", header: "Default access" },
+          { key: "verdict", header: "", className: "min-w-[16rem]" },
+        ]}
+        rows={pools.map((p) => {
+          const v = p.verdicts?.[mode] || {};
+          const gaps = [
+            p.policiesWithoutRadius ? `${p.policiesWithoutRadius} with none` : "",
+            p.policiesWithMissingRadius ? `${p.policiesWithMissingRadius} deleted` : "",
+          ].filter(Boolean).join(", ");
+          return {
+            name: p.name,
+            role: p.roles?.[mode] === "unit" ? "unit SSIDs" : "shared SSIDs",
+            ssidsHere: p.ssidsHere,
+            set: p.setId
+              ? `${p.setName || p.setId}${p.setPoolsOnTenant > 1
+                  ? ` · shared by ${p.setPoolsOnTenant} services` : ""}`
+              : "none",
+            policyCount: p.setId ? p.policyCount : null,
+            radius: p.setId
+              ? <span className={gaps ? "text-amber-800" : ""}>
+                  {p.radiusGroupCount}{gaps ? ` · ${gaps}` : ""}
+                </span>
+              : null,
+            access: <span className={tone[v.status] || ""}>
+                      {ACCESS(p.defaultAccess)}
+                      {v.status === "warning" ? ` (expects ${ACCESS(v.expected)})` : ""}
+                    </span>,
+            verdict: <span className={`text-xs ${tone[v.status] || ""}`}>{v.reason}</span>,
+          };
+        })}
+      />
+      {(design.sets || []).filter((s: any) => s.defaultAccessMixed).map((s: any) => (
+        <p key={s.id} className="text-xs text-amber-800 mt-2">
+          Policy set <strong>{s.name || s.id}</strong> sits behind {s.poolsOnTenant} DPSK services
+          on this tenant that disagree on default access — the same unmatched passphrase falls
+          through on one and is refused on another.
+        </p>
+      ))}
+      {pools.some((p) => !p.setId && p.verdicts?.[mode]?.status === "warning")
+        && !!(design.unattachedSets || []).length && (
+        <p className="text-xs text-amber-800 mt-2">
+          Policy set(s) on this tenant attached to no DPSK service:{" "}
+          {(design.unattachedSets || []).slice(0, 5).map((s: any) =>
+            `${s.name || s.id} (${s.policyCount ?? "?"} policies)`).join(", ")}
+          {(design.unattachedSets || []).length > 5 ? ", …" : ""}. If one of these was
+          built for this venue, it was never attached.
+        </p>
+      )}
+      {!flagged.length && pools.some((p) => p.verdicts?.[mode]?.status === "ok") && (
+        <p className="text-xs text-green-700 mt-2">
+          Every DPSK service with a policy set has the default access a {mode === "unit"
+            ? "per-unit" : "site-wide"} design needs.
+        </p>
+      )}
+    </Card>
+  );
+}
+
 /**
  * DPSK / identity summary.
  *
@@ -3510,11 +3647,18 @@ function Addressing({ report }: { report: any }) {
  * builds it from an allowlist and raises rather than emit a forbidden key
  * (shape._dpsk_safe), so there is nothing sensitive here to render.
  */
-function Dpsk({ report, base, qs }: {
+function Dpsk({ report, base, qs, dpskMode, setDpskMode }: {
   report: any; base: string; qs: (extra?: Record<string, string>) => string;
+  dpskMode: "site" | "unit" | null; setDpskMode: (mode: "site" | "unit" | null) => void;
 }) {
   const dpsk = report.dpsk || {};
   const pools: any[] = dpsk.pools || [];
+  const design = dpsk.design || {};
+  // The mode in force on this screen: the reader's toggle, else what the
+  // report judged (detected, or what the PDF was asked for).
+  const mode: "site" | "unit" = dpskMode || design.mode || design.detected || "site";
+  const verdictOf = (poolId: string) =>
+    (design.pools || []).find((p: any) => p.id === poolId)?.verdicts?.[mode];
 
   if (!dpsk.inUse) {
     return (
@@ -3536,6 +3680,9 @@ function Dpsk({ report, base, qs }: {
 
   return (
     <div className="space-y-4">
+      <DpskDesign design={design} mode={mode}
+                  onMode={(m) => setDpskMode(m === design.detected ? null : m)} />
+
       <Section id="identity.dpsk-summary">
       <div className="grid gap-3 sm:grid-cols-4">
         <Stat label="DPSK pools" value={dpsk.poolCount} tone="blue" sub="used by this venue" />
@@ -3600,10 +3747,14 @@ function Dpsk({ report, base, qs }: {
               {pool.expirationOffset ? ` · offset ${pool.expirationOffset}` : ""}
             </dd>
             <dt className="text-gray-500">Default access</dt>
-            <dd className="text-gray-900">
+            <dd className={verdictOf(pool.id)?.status === "warning"
+                             ? "text-amber-800 font-medium" : "text-gray-900"}>
               {pool.policyDefaultAccess === null || pool.policyDefaultAccess === undefined
-                ? "—" : pool.policyDefaultAccess ? "allow" : "deny"}
+                ? "—" : pool.policyDefaultAccess ? "ACCEPT" : "REJECT"}
               {pool.hasPolicySet ? " · policy set attached" : ""}
+              {verdictOf(pool.id)?.status === "warning" &&
+                ` · ${mode === "unit" ? "per-unit" : "site-wide"} expects ` +
+                (verdictOf(pool.id).expected ? "ACCEPT" : "REJECT")}
             </dd>
             <dt className="text-gray-500">Notifications</dt>
             <dd className="text-gray-900">{pool.autoNotifications ? "automatic" : "off"}</dd>

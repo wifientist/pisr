@@ -175,12 +175,23 @@ async def get_venues(request: Request,
             "venues": allowed.filter_venues(override, venues)}
 
 
+# The Identity tab's site-wide / per-unit toggle. It changes which default
+# access the `dpsk-default-access` check expects and nothing else — not what is
+# fetched, not what is shown — so it needs no control of its own beyond the
+# two values it may take. Omitted means the mode the report detects.
+_DPSK_MODE_HELP = ("Judge DPSK default access as a site-wide (`site`) or per-unit "
+                   "(`unit`) design. Omit for the detected mode.")
+
+
 @router.get("/{controller_id}/report",
             dependencies=[Depends(require_grants(GRANT_VENUE_REPORT))])
 async def get_report(request: Request,
                      controller_id: int,
                      venue_id: str = Query(..., description="Venue to report on"),
-                     tenant_id: Optional[str] = Query(None)):
+                     tenant_id: Optional[str] = Query(None),
+                     dpsk_mode: Optional[str] = Query(None, alias="dpskMode",
+                                                      pattern="^(site|unit)$",
+                                                      description=_DPSK_MODE_HELP)):
     """
     One venue, polled once, right now. Roughly a dozen concurrent reads; expect
     a few seconds on a large venue, most of it the switch-port query.
@@ -197,7 +208,7 @@ async def get_report(request: Request,
     logger.info("prism: user=%s role=%s controller=%s tenant=%s venue=%s",
                 getattr(request.state, "prism_user", "-"), role,
                 cfg.id, override, venue_id)
-    return redact(await build_report(r1, override, venue_id),
+    return redact(await build_report(r1, override, venue_id, dpsk_mode),
                   hidden_of(request))
 
 
@@ -210,7 +221,10 @@ async def get_report_pdf(request: Request,
                          label: Optional[str] = Query(
                              None, description="Human name for the tenant, used in the "
                                                "report header. A tenant id is a hex string "
-                                               "and reads badly on a shared document.")):
+                                               "and reads badly on a shared document."),
+                         dpsk_mode: Optional[str] = Query(None, alias="dpskMode",
+                                                          pattern="^(site|unit)$",
+                                                          description=_DPSK_MODE_HELP)):
     """
     The whole review as a PDF.
 
@@ -239,7 +253,7 @@ async def get_report_pdf(request: Request,
     # the policy. Both go through `redact` for exactly that reason.
     role = role_of(request)
     hidden = hidden_of(request)
-    report = redact(await build_report(r1, override, venue_id), hidden)
+    report = redact(await build_report(r1, override, venue_id, dpsk_mode), hidden)
     context = build_pdf_context(report, cfg.name, label or tenant_id)
 
     template = _jinja().get_template("reports/prism.html")
